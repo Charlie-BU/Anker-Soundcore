@@ -42,6 +42,8 @@
 	<string>连接并管理你的安克 AI 录音豆（D3200）。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接录音豆开启的本地 Wi-Fi SoftAP 热点，高速批量导出录音。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>在双麦面对面对话与手机直录模式中采集本机麦克风语音。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>在设备端离线转写录音豆录制的音频。</string>
 	<key>NSSupportsLiveActivities</key>

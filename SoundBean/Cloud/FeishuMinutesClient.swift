@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import AppKit
+#endif
 
 struct FeishuMinutesSyncResult: Sendable {
     var syncedCount: Int
@@ -163,52 +166,114 @@ final class FeishuMinutesClient {
         return appId
     }
 
-    /// Uses an already-logged-in local `lark-cli` on Mac to fetch Feishu Minutes and immediately sync them to Railway for iPhone + Mac!
+    /// Uses an already-installed local `lark-cli` on Mac to fetch Feishu Minutes (auto-triggering browser Device Flow login if needed) and immediately sync them to Railway for iPhone + Mac!
     func syncViaLocalLarkCli(query: String? = nil, minuteUrlOrToken: String? = nil) async throws -> FeishuMinutesSyncResult {
         guard let cli = Self.detectLocalLarkCliPath() else {
             throw CloudClientError.serverError("未检测到本机 lark-cli，请使用飞书网页 OAuth 连接。")
         }
 
-        var tokens: [String] = []
-        if let input = minuteUrlOrToken?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
-            if let extracted = Self.extractMinuteToken(input) {
-                tokens.append(extracted)
+        do {
+            return try await performLocalLarkCliSync(cli: cli, query: query, minuteUrlOrToken: minuteUrlOrToken)
+        } catch let err as LarkCliInvokeError where err.requiresUserAuth {
+            try await authorizeLocalLarkCliInBrowser(cli: cli)
+            return try await performLocalLarkCliSync(cli: cli, query: query, minuteUrlOrToken: minuteUrlOrToken)
+        }
+    }
+
+    private func authorizeLocalLarkCliInBrowser(cli: String) async throws {
+        let initOut = try await Self.runCli(
+            executable: cli,
+            arguments: ["auth", "login", "--domain", "minutes,drive", "--no-wait", "--json"],
+            timeoutSeconds: 20
+        )
+        guard let root = try? JSONSerialization.jsonObject(with: initOut) as? [String: Any] else {
+            throw CloudClientError.serverError("启动本机 lark-cli 飞书授权失败")
+        }
+        let dataDict = (root["data"] as? [String: Any]) ?? root
+        let urlString = (dataDict["verification_uri_complete"] as? String)
+            ?? (dataDict["verification_url"] as? String)
+            ?? (dataDict["verification_uri"] as? String)
+            ?? (root["verification_uri_complete"] as? String)
+            ?? (root["verification_url"] as? String)
+        let deviceCode = (dataDict["device_code"] as? String) ?? (root["device_code"] as? String)
+        guard let urlString, let verifyURL = URL(string: urlString), let deviceCode, !deviceCode.isEmpty else {
+            throw CloudClientError.serverError("未能获取飞书浏览器授权链接，请使用网页 OAuth 或终端执行 lark-cli auth login")
+        }
+        _ = NSWorkspace.shared.open(verifyURL)
+        _ = try await Self.runCli(
+            executable: cli,
+            arguments: ["auth", "login", "--device-code", deviceCode, "--json"],
+            timeoutSeconds: 180
+        )
+    }
+
+    private func performLocalLarkCliSync(cli: String, query: String?, minuteUrlOrToken: String?) async throws -> FeishuMinutesSyncResult {
+        var orderedTokens: [String] = []
+        var seenTokens = Set<String>()
+        var searchMetaByToken: [String: [String: Any]] = [:]
+
+        func recordToken(_ raw: String, meta: [String: Any]? = nil) {
+            guard !raw.isEmpty else { return }
+            if let meta { searchMetaByToken[raw] = meta }
+            if seenTokens.insert(raw).inserted {
+                orderedTokens.append(raw)
             }
         }
 
-        if tokens.isEmpty {
-            var args = ["minutes", "+search", "--as", "user", "--format", "json"]
-            if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
-                args += ["--query", q]
-            } else if let openId = Self.detectLocalLarkUserOpenId() {
-                args += ["--owner-ids", openId]
-            }
-            let searchOut = try await Self.runCli(executable: cli, arguments: args)
-            if let obj = try? JSONSerialization.jsonObject(with: searchOut) as? [String: Any],
-               let data = obj["data"] as? [String: Any] {
-                let items = (data["minutes"] as? [[String: Any]]) ?? (data["items"] as? [[String: Any]]) ?? []
-                for it in items {
-                    if let tk = (it["minute_token"] as? String) ?? (it["token"] as? String) {
-                        tokens.append(tk)
-                    } else if let urlStr = it["url"] as? String, let tk = Self.extractMinuteToken(urlStr) {
-                        tokens.append(tk)
+        if let input = minuteUrlOrToken?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty,
+           let extracted = Self.extractMinuteToken(input) {
+            recordToken(extracted)
+        }
+
+        if orderedTokens.isEmpty {
+            let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let searchArgSets: [[String]] = !trimmedQuery.isEmpty
+                ? [["minutes", "+search", "--as", "user", "--query", trimmedQuery, "--format", "json"]]
+                : [
+                    ["minutes", "+search", "--as", "user", "--owner-ids", "me", "--format", "json"],
+                    ["minutes", "+search", "--as", "user", "--participant-ids", "me", "--format", "json"],
+                ]
+
+            for (idx, args) in searchArgSets.enumerated() {
+                do {
+                    let searchOut = try await Self.runCli(executable: cli, arguments: args)
+                    if let obj = try? JSONSerialization.jsonObject(with: searchOut) as? [String: Any],
+                       let data = obj["data"] as? [String: Any] {
+                        let items = (data["minutes"] as? [[String: Any]]) ?? (data["items"] as? [[String: Any]]) ?? []
+                        for it in items {
+                            if let tk = (it["minute_token"] as? String) ?? (it["token"] as? String) {
+                                recordToken(tk, meta: it)
+                            } else if let urlStr = it["url"] as? String, let tk = Self.extractMinuteToken(urlStr) {
+                                recordToken(tk, meta: it)
+                            }
+                        }
                     }
+                } catch {
+                    if idx == 0 && searchArgSets.count == 1 { throw error }
+                    if let invokeErr = error as? LarkCliInvokeError, invokeErr.requiresUserAuth { throw invokeErr }
                 }
             }
         }
 
-        let uniqueTokens = Array(Set(tokens)).prefix(15)
+        let uniqueTokens = Array(orderedTokens.prefix(15))
         guard !uniqueTokens.isEmpty else {
             return FeishuMinutesSyncResult(syncedCount: 0, permissionDeniedTokens: [], errorMessages: [])
         }
+
+        let tempOutDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("soundbean-lark-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempOutDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempOutDir) }
 
         let detailArgs = [
             "minutes", "+detail", "--as", "user",
             "--minute-tokens", uniqueTokens.joined(separator: ","),
             "--summary", "--todo", "--chapter", "--keyword", "--transcript",
+            "--output-dir", tempOutDir.path,
+            "--overwrite",
             "--format", "json",
         ]
-        let detailOut = try await Self.runCli(executable: cli, arguments: detailArgs)
+        let detailOut = try await Self.runCli(executable: cli, arguments: detailArgs, timeoutSeconds: 45)
         guard let root = try? JSONSerialization.jsonObject(with: detailOut) as? [String: Any] else {
             throw CloudClientError.serverError("解析 lark-cli 妙记结果失败")
         }
@@ -218,7 +283,7 @@ final class FeishuMinutesClient {
         let items: [[String: Any]] = {
             if let arr = dataNode as? [[String: Any]] { return arr }
             if let dict = dataNode as? [String: Any] {
-                if let list = dict["items"] as? [[String: Any]] ?? dict["minutes"] as? [[String: Any]] {
+                if let list = dict["minutes"] as? [[String: Any]] ?? dict["items"] as? [[String: Any]] {
                     return list
                 }
                 return [dict]
@@ -231,12 +296,18 @@ final class FeishuMinutesClient {
             guard let tk = (minuteDict["token"] as? String)
                 ?? (minuteDict["minute_token"] as? String)
                 ?? (entry["minute_token"] as? String) else { continue }
+            let searchFallback = searchMetaByToken[tk] ?? [:]
 
-            let title = (minuteDict["title"] as? String) ?? "飞书妙记 \(tk.suffix(6))"
-            let url = (minuteDict["url"] as? String) ?? "https://feishu.cn/minutes/\(tk)"
-            let rawDur = Int("\(minuteDict["duration"] ?? 0)") ?? 0
+            let title = (minuteDict["title"] as? String)
+                ?? (searchFallback["title"] as? String)
+                ?? "飞书妙记 \(tk.suffix(6))"
+            let url = (minuteDict["url"] as? String)
+                ?? (searchFallback["url"] as? String)
+                ?? "https://feishu.cn/minutes/\(tk)"
+            let noteId = (entry["note_id"] as? String) ?? (minuteDict["note_id"] as? String)
+            let rawDur = Int("\(minuteDict["duration"] ?? searchFallback["duration"] ?? 0)") ?? 0
             let durMs = rawDur > 100_000 ? rawDur : rawDur * 1000
-            let rawCreate = Double("\(minuteDict["create_time"] ?? 0)") ?? 0
+            let rawCreate = Double("\(minuteDict["create_time"] ?? searchFallback["create_time"] ?? 0)") ?? 0
             let createSec = rawCreate > 1e11 ? rawCreate / 1000.0 : rawCreate
             let recordedAt = createSec > 0 ? Date(timeIntervalSince1970: createSec) : .now
 
@@ -277,6 +348,7 @@ final class FeishuMinutesClient {
                 source: .feishuMinutes,
                 feishuMinuteToken: tk,
                 feishuMinuteUrl: url,
+                feishuNoteId: noteId,
                 title: title,
                 recordedAt: recordedAt,
                 durationMs: durMs,
@@ -294,22 +366,37 @@ final class FeishuMinutesClient {
         return FeishuMinutesSyncResult(syncedCount: count, permissionDeniedTokens: [], errorMessages: [])
     }
 
-    private static func detectLocalLarkUserOpenId() -> String? {
-        let configURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".lark-cli/config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let apps = json["apps"] as? [[String: Any]],
-              let users = apps.first?["users"] as? [[String: Any]],
-              let openId = users.first?["userOpenId"] as? String else { return nil }
-        return openId
+    struct LarkCliInvokeError: LocalizedError, Sendable {
+        let message: String
+        let requiresUserAuth: Bool
+        var errorDescription: String? { message }
     }
 
-    private static func runCli(executable: String, arguments: [String]) async throws -> Data {
+    nonisolated static func parseLarkCliErrorEnvelope(_ data: Data) -> LarkCliInvokeError? {
+        guard !data.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == false else { return nil }
+        let errDict = (obj["error"] as? [String: Any]) ?? [:]
+        let errType = (errDict["type"] as? String) ?? ""
+        let subtype = (errDict["subtype"] as? String) ?? ""
+        let msg = (errDict["message"] as? String) ?? "lark-cli 调用失败"
+        let needsAuth = errType == "authentication"
+            || subtype == "token_missing"
+            || subtype == "token_expired"
+            || subtype == "missing_scope"
+            || msg.contains("need_user_authorization")
+        return LarkCliInvokeError(message: msg, requiresUserAuth: needsAuth)
+    }
+
+    private static func runCli(executable: String, arguments: [String], timeoutSeconds: Int = 30) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: executable)
             proc.arguments = arguments
+            var env = ProcessInfo.processInfo.environment
+            env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+            env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+            proc.environment = env
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardOutput = outPipe
@@ -317,7 +404,7 @@ final class FeishuMinutesClient {
             try proc.run()
 
             let watchdog = Task {
-                try? await Task.sleep(for: .seconds(30))
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
                 if proc.isRunning { proc.terminate() }
             }
             defer { watchdog.cancel() }
@@ -326,8 +413,12 @@ final class FeishuMinutesClient {
             async let errTask = Task.detached { errPipe.fileHandleForReading.readDataToEndOfFile() }.value
             let (outData, errData) = await (outTask, errTask)
             proc.waitUntilExit()
+
+            if let cliErr = parseLarkCliErrorEnvelope(outData) ?? parseLarkCliErrorEnvelope(errData) {
+                throw cliErr
+            }
             if proc.terminationStatus != 0 && outData.isEmpty {
-                let errText = String(decoding: errData, as: UTF8.self)
+                let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 throw CloudClientError.serverError(errText.isEmpty ? "lark-cli 调用超时或失败" : errText)
             }
             return outData

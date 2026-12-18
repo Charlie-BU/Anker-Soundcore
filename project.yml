@@ -60,6 +60,7 @@ targets:
         NSBluetoothAlwaysUsageDescription: "连接并管理你的安克 AI 录音豆（D3200），同步电量、实时音频与离线录音。"
         NSBluetoothPeripheralUsageDescription: "连接并管理你的安克 AI 录音豆（D3200）。"
         NSLocalNetworkUsageDescription: "连接录音豆开启的本地 Wi-Fi SoftAP 热点，高速批量导出录音。"
+        NSMicrophoneUsageDescription: "在双麦面对面对话与手机直录模式中采集本机麦克风语音。"
         NSSpeechRecognitionUsageDescription: "在设备端离线转写录音豆录制的音频。"
         NSSupportsLiveActivities: true
         NSAppTransportSecurity:
@@ -88,6 +89,7 @@ targets:
             CFBundleURLSchemes: [soundbean]
         NSBluetoothAlwaysUsageDescription: "连接并管理你的安克 AI 录音豆（D3200），同步电量、实时音频与离线录音。"
         NSLocalNetworkUsageDescription: "连接录音豆开启的本地 Wi-Fi SoftAP 热点，高速批量导出录音。"
+        NSMicrophoneUsageDescription: "在双麦面对面对话与本机直录模式中采集 Mac 麦克风语音。"
         NSSpeechRecognitionUsageDescription: "在 Mac 本地离线转写录音豆录制的音频。"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

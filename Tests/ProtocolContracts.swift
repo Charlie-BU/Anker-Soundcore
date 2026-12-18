@@ -491,6 +491,11 @@ enum ProtocolContractChecks {
         try expect(CloudPairing.parsePairInput("soundbean://pair?endpoint=http%3A%2F%2Fevil.example&invite=ab23cd45") == nil, "Non-HTTPS pair URL must be rejected")
         try expect(CloudPairing.generateQRCodeImage(from: "soundbean://pair?invite=AB23CD45") != nil, "CoreImage QR generated")
         try expect(FeishuMinutesClient.extractMinuteToken("https://airjelly.feishu.cn/minutes/obcn8899aabbcc?from=from_copylink") == "obcn8899aabbcc", "Feishu minute token extracted")
+        #if os(macOS)
+        let cliAuthErrJSON = Data(#"{"ok":false,"identity":"user","error":{"type":"authentication","subtype":"token_missing","message":"need_user_authorization"}}"#.utf8)
+        let parsedCliErr = FeishuMinutesClient.parseLarkCliErrorEnvelope(cliAuthErrJSON)
+        try expect(parsedCliErr?.requiresUserAuth == true, "lark-cli token_missing must trigger browser Device Flow login")
+        #endif
 
         // Canonical cloud UUID adoption & displayTranscriptText alias application
         let canonicalId = UUID().uuidString.lowercased()
