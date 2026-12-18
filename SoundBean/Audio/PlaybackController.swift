@@ -1,0 +1,290 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+import Observation
+
+/// Dual-platform (`AVAudioPlayer` local `.caf`/`.wav`/`.m4a` + `AVPlayer` remote presigned URL) playback engine
+/// with variable speed (`0.75x ... 2.0x`), highlight pin seeking, interruption safety, and Now Playing integration.
+@MainActor
+@Observable
+final class PlaybackController: NSObject, AVAudioPlayerDelegate {
+    static let supportedRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private(set) var activeRecordingId: String?
+    private(set) var isPlaying = false
+    private(set) var currentTimeMs = 0
+    private(set) var durationMs = 0
+    private(set) var rate: Float = 1.0
+
+    private var localPlayer: AVAudioPlayer?
+    private var remotePlayer: AVPlayer?
+    private var remoteEndObserver: NSObjectProtocol?
+    private var tickTask: Task<Void, Never>?
+    private var activeTitle: String = "安克录音豆"
+    private var commandsInstalled = false
+
+    var progressFraction: Double {
+        guard durationMs > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(currentTimeMs) / Double(durationMs)))
+    }
+
+    func loadAndPlay(
+        recordingId: String,
+        title: String,
+        localURL: URL?,
+        remoteURL: URL?,
+        fallbackDurationMs: Int = 0,
+        autoPlay: Bool = true
+    ) throws {
+        if activeRecordingId == recordingId, localPlayer != nil || remotePlayer != nil {
+            if autoPlay { togglePlayPause() }
+            return
+        }
+        stop()
+        activeRecordingId = recordingId
+        activeTitle = title
+        configureAudioSessionIfNeeded()
+        installRemoteCommandsIfNeeded()
+
+        if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
+            let playableURL = try OpusCodec.ensurePlayableURL(for: localURL)
+            let player = try AVAudioPlayer(contentsOf: playableURL)
+            player.delegate = self
+            player.enableRate = true
+            player.rate = rate
+            player.prepareToPlay()
+            localPlayer = player
+            let detectedMs = Int(player.duration * 1000)
+            durationMs = detectedMs > 0 ? detectedMs : fallbackDurationMs
+            currentTimeMs = 0
+            if autoPlay {
+                isPlaying = player.play()
+                if isPlaying { startTicker() }
+            }
+            updateNowPlaying()
+            return
+        }
+
+        if let remoteURL {
+            let item = AVPlayerItem(url: remoteURL)
+            let player = AVPlayer(playerItem: item)
+            remotePlayer = player
+            durationMs = fallbackDurationMs
+            currentTimeMs = 0
+            remoteEndObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.didPlayToEndTimeNotification,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleEnded()
+                }
+            }
+            if autoPlay {
+                player.playImmediately(atRate: rate)
+                isPlaying = true
+                startTicker()
+            }
+            updateNowPlaying()
+            return
+        }
+
+        activeRecordingId = nil
+        throw OpusCodecError.emptyInput
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pause()
+        } else {
+            resume()
+        }
+    }
+
+    func pause() {
+        localPlayer?.pause()
+        remotePlayer?.pause()
+        isPlaying = false
+        stopTicker()
+        updateNowPlaying()
+    }
+
+    func resume() {
+        configureAudioSessionIfNeeded()
+        if let lp = localPlayer {
+            if durationMs > 0 && currentTimeMs >= max(100, durationMs - 80) {
+                lp.currentTime = 0
+                currentTimeMs = 0
+            }
+            lp.rate = rate
+            isPlaying = lp.play()
+            if isPlaying { startTicker() }
+            updateNowPlaying()
+        } else if let rp = remotePlayer {
+            if durationMs > 0 && currentTimeMs >= max(100, durationMs - 80) {
+                rp.seek(to: .zero)
+                currentTimeMs = 0
+            }
+            rp.playImmediately(atRate: rate)
+            isPlaying = true
+            startTicker()
+            updateNowPlaying()
+        }
+    }
+
+    func seek(toMs targetMs: Int) {
+        let clamped = max(0, durationMs > 0 ? min(targetMs, durationMs) : targetMs)
+        currentTimeMs = clamped
+        let seconds = Double(clamped) / 1000.0
+        if let lp = localPlayer {
+            lp.currentTime = seconds
+        } else if let rp = remotePlayer {
+            rp.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        updateNowPlaying()
+    }
+
+    func skip(deltaMs: Int) {
+        seek(toMs: currentTimeMs + deltaMs)
+    }
+
+    func setRate(_ newRate: Float) {
+        rate = newRate
+        if let lp = localPlayer {
+            lp.rate = newRate
+        } else if let rp = remotePlayer, isPlaying {
+            rp.rate = newRate
+        }
+        updateNowPlaying()
+    }
+
+    func cycleRate() {
+        if let idx = Self.supportedRates.firstIndex(of: rate) {
+            setRate(Self.supportedRates[(idx + 1) % Self.supportedRates.count])
+        } else {
+            setRate(1.0)
+        }
+    }
+
+    func stop() {
+        stopTicker()
+        localPlayer?.delegate = nil
+        localPlayer?.stop()
+        localPlayer = nil
+        remotePlayer?.pause()
+        if let obs = remoteEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            remoteEndObserver = nil
+        }
+        remotePlayer = nil
+        isPlaying = false
+        currentTimeMs = 0
+        durationMs = 0
+        activeRecordingId = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.handleEnded()
+        }
+    }
+
+    private func handleEnded() {
+        isPlaying = false
+        currentTimeMs = durationMs
+        stopTicker()
+        updateNowPlaying()
+    }
+
+    private func startTicker() {
+        stopTicker()
+        tickTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard let self else { return }
+                if let lp = self.localPlayer {
+                    self.currentTimeMs = Int(lp.currentTime * 1000)
+                    if !lp.isPlaying && self.isPlaying {
+                        // External audio interruption paused playback mid-file; preserve currentTimeMs!
+                        self.isPlaying = false
+                        self.stopTicker()
+                        self.updateNowPlaying()
+                        return
+                    }
+                } else if let rp = self.remotePlayer {
+                    let secs = rp.currentTime().seconds
+                    if secs.isFinite && secs >= 0 {
+                        self.currentTimeMs = Int(secs * 1000)
+                    }
+                    if let itemDur = rp.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                        self.durationMs = Int(itemDur * 1000)
+                    }
+                    if rp.timeControlStatus == .paused && self.isPlaying && rp.currentItem?.status == .failed {
+                        self.pause()
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopTicker() {
+        tickTask?.cancel()
+        tickTask = nil
+    }
+
+    private func configureAudioSessionIfNeeded() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowAirPlay, .allowBluetoothA2DP])
+        try? session.setActive(true)
+        #endif
+    }
+
+    private func installRemoteCommandsIfNeeded() {
+        guard !commandsInstalled else { return }
+        commandsInstalled = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(deltaMs: 15_000) }
+            return .success
+        }
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(deltaMs: -15_000) }
+            return .success
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard activeRecordingId != nil else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: activeTitle,
+            MPMediaItemPropertyArtist: "安克录音豆",
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(currentTimeMs) / 1000.0,
+            MPMediaItemPropertyPlaybackDuration: Double(durationMs) / 1000.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0.0,
+        ]
+        if durationMs <= 0 {
+            info.removeValue(forKey: MPMediaItemPropertyPlaybackDuration)
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}

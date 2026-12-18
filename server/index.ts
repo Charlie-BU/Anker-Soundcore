@@ -1,0 +1,1365 @@
+import { Hono } from "hono";
+import { timingSafeEqual, createHash, randomBytes, randomUUID } from "node:crypto";
+
+// ── Pure helpers (exported for unit tests) ──────────────────────────────────
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ALLOWED_AUDIO_EXTS = new Set(["ogg", "opus", "m4a", "wav", "caf"]);
+
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function sanitizeSpeakerAliases(
+  base: Record<string, string>,
+  patch: Record<string, unknown>
+): Record<string, string> {
+  const out: Record<string, string> = { ...base };
+  for (const [k, rawVal] of Object.entries(patch)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (rawVal === null || rawVal === "") {
+      delete out[key];
+    } else if (typeof rawVal === "string" && rawVal.trim()) {
+      out[key] = rawVal.trim().slice(0, 64);
+    }
+  }
+  return out;
+}
+
+export function isValidRecordingS3Key(recordingId: string, key: string): boolean {
+  const re = new RegExp(`^recordings/${recordingId}/audio\\.(ogg|opus|m4a|wav|caf)$`, "i");
+  return re.test(key);
+}
+
+export function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+export function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export function buildVhostEndpoint(endpoint: string, bucket: string): string {
+  const u = new URL(endpoint);
+  if (!u.hostname.startsWith(`${bucket}.`)) {
+    u.hostname = `${bucket}.${u.hostname}`;
+  }
+  return u.origin;
+}
+
+export function generateInviteCode(length = 8): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = randomBytes(length);
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += alphabet[bytes[i]! % alphabet.length];
+  }
+  return out;
+}
+
+export function extractMinuteToken(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      const u = new URL(trimmed);
+      const parts = u.pathname.split("/").filter(Boolean);
+      const idx = parts.indexOf("minutes");
+      const candidate = idx >= 0 ? parts[idx + 1] : parts[parts.length - 1];
+      return candidate && /^[A-Za-z0-9_-]{8,64}$/.test(candidate) ? candidate : null;
+    }
+  } catch {
+    return null;
+  }
+  return /^[A-Za-z0-9_-]{8,64}$/.test(trimmed) ? trimmed : null;
+}
+
+export interface TranscriptSegment {
+  startMs: number;
+  endMs: number;
+  speaker?: string;
+  text: string;
+}
+
+export function parseFeishuTranscriptText(raw: string): {
+  fullText: string;
+  segments: TranscriptSegment[];
+} {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const segments: TranscriptSegment[] = [];
+  // Matches Feishu transcript header: "张三 00:01:23.450" or "说话人 1 01:23"
+  const headerRe = /^(.+?)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,3}))?\s*$/;
+  let currentSpeaker: string | undefined;
+  let currentStartMs = 0;
+  let currentLines: string[] = [];
+
+  const flush = (nextStartMs?: number) => {
+    const text = currentLines.join("\n").trim();
+    if (text) {
+      segments.push({
+        startMs: currentStartMs,
+        endMs: nextStartMs && nextStartMs > currentStartMs ? nextStartMs : currentStartMs + 3000,
+        speaker: currentSpeaker,
+        text,
+      });
+    }
+    currentLines = [];
+  };
+
+  for (const line of lines) {
+    const m = headerRe.exec(line.trim());
+    if (m) {
+      const hasHours = m[4] !== undefined;
+      const hours = hasHours ? Number(m[2]) : 0;
+      const mins = hasHours ? Number(m[3]) : Number(m[2]);
+      const secs = hasHours ? Number(m[4]) : Number(m[3]);
+      const frac = m[5] ? Number(m[5].padEnd(3, "0")) : 0;
+      const ms = ((hours * 3600 + mins * 60 + secs) * 1000) + frac;
+      flush(ms);
+      currentSpeaker = m[1]!.trim();
+      currentStartMs = ms;
+    } else if (line.trim()) {
+      currentLines.push(line.trim());
+    }
+  }
+  flush();
+
+  if (segments.length === 0) {
+    const cleaned = raw.trim();
+    return { fullText: cleaned, segments: [] };
+  }
+  const fullText = segments
+    .map((s) => (s.speaker ? `${s.speaker}：${s.text}` : s.text))
+    .join("\n");
+  return { fullText, segments };
+}
+
+export function mergeNumberArrays(a: unknown, b: unknown): number[] {
+  const set = new Set<number>();
+  for (const src of [a, b]) {
+    if (Array.isArray(src)) {
+      for (const v of src) {
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+          set.add(Math.round(v));
+        }
+      }
+    }
+  }
+  return [...set].sort((x, y) => x - y);
+}
+
+// ── Schema & Database connection ────────────────────────────────────────────
+
+const SCHEMA_SQL = `
+CREATE SEQUENCE IF NOT EXISTS sync_revision_seq START WITH 1 INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS devices (
+  serial_number TEXT PRIMARY KEY,
+  ble_mac       TEXT,
+  name          TEXT NOT NULL DEFAULT 'soundcore Work',
+  firmware      TEXT,
+  account_id    TEXT,
+  binding_key   TEXT,
+  revision      BIGINT NOT NULL DEFAULT nextval('sync_revision_seq'),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS devices_revision_idx ON devices (revision);
+
+CREATE TABLE IF NOT EXISTS recordings (
+  id                  UUID PRIMARY KEY,
+  source              TEXT NOT NULL CHECK (source IN ('d3200', 'feishu_minutes')),
+  device_sn           TEXT,
+  device_file_id      BIGINT,
+  feishu_minute_token TEXT UNIQUE,
+  feishu_minute_url   TEXT,
+  feishu_note_id      TEXT,
+  title               TEXT NOT NULL,
+  recorded_at         TIMESTAMPTZ NOT NULL,
+  duration_ms         INTEGER NOT NULL DEFAULT 0,
+  size_bytes          BIGINT NOT NULL DEFAULT 0,
+  audio_s3_key        TEXT,
+  audio_format        TEXT,
+  highlights_ms       JSONB NOT NULL DEFAULT '[]'::jsonb,
+  speaker_aliases     JSONB NOT NULL DEFAULT '{}'::jsonb,
+  transcript_text     TEXT NOT NULL DEFAULT '',
+  transcript_segments JSONB NOT NULL DEFAULT '[]'::jsonb,
+  translations        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ai_digest           JSONB,
+  stt_provider        TEXT,
+  source_language     TEXT,
+  deleted_at          TIMESTAMPTZ,
+  revision            BIGINT NOT NULL DEFAULT nextval('sync_revision_seq'),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS recordings_device_file_uidx
+  ON recordings (device_sn, device_file_id)
+  WHERE device_sn IS NOT NULL AND device_file_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS recordings_revision_idx ON recordings (revision);
+CREATE INDEX IF NOT EXISTS recordings_recorded_at_idx ON recordings (recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS integrations (
+  provider       TEXT PRIMARY KEY,
+  app_id         TEXT NOT NULL DEFAULT '',
+  app_secret     TEXT NOT NULL DEFAULT '',
+  user_open_id   TEXT,
+  user_name      TEXT,
+  access_token   TEXT NOT NULL DEFAULT '',
+  refresh_token  TEXT,
+  expires_at     TIMESTAMPTZ,
+  scopes         TEXT,
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS client_sessions (
+  id           UUID PRIMARY KEY,
+  device_name  TEXT NOT NULL,
+  platform     TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS pairing_invites (
+  code         TEXT PRIMARY KEY,
+  created_by   UUID REFERENCES client_sessions(id) ON DELETE CASCADE,
+  expires_at   TIMESTAMPTZ NOT NULL,
+  consumed_at  TIMESTAMPTZ,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state        TEXT PRIMARY KEY,
+  redirect_uri TEXT NOT NULL,
+  expires_at   TIMESTAMPTZ NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`;
+
+let dbClient: InstanceType<typeof Bun.SQL> | null = null;
+let schemaReady: Promise<void> | null = null;
+
+async function getDb(): Promise<InstanceType<typeof Bun.SQL>> {
+  const url = Bun.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL is not configured");
+  if (!dbClient) {
+    const disableTls = /[?&]sslmode=disable\b/i.test(url);
+    const isRailwayInternal = url.includes(".railway.internal") || url.includes("railway");
+    dbClient = new Bun.SQL({
+      url,
+      tls: disableTls ? false : { rejectUnauthorized: !isRailwayInternal },
+      max: 10,
+    });
+  }
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      await dbClient!.unsafe(SCHEMA_SQL);
+    })().catch((err) => {
+      schemaReady = null;
+      dbClient = null;
+      throw err;
+    });
+  }
+  await schemaReady;
+  return dbClient;
+}
+
+export function resolvePublicOrigin(reqUrl: string, headers: { host?: string }, envDomain?: string): string {
+  const cleanDomain = envDomain?.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  if (cleanDomain) return `https://${cleanDomain}`;
+  const h = headers.host?.trim();
+  if (h && !h.startsWith("localhost") && !h.startsWith("127.0.0.1") && !h.startsWith("0.0.0.0")) {
+    return `https://${h}`;
+  }
+  return new URL(reqUrl).origin.replace(/^http:/, "https:");
+}
+
+function getS3(): InstanceType<typeof Bun.S3Client> | null {
+  const endpoint = Bun.env.S3_ENDPOINT;
+  const bucket = Bun.env.S3_BUCKET;
+  const accessKeyId = Bun.env.S3_ACCESS_KEY_ID;
+  const secretAccessKey = Bun.env.S3_SECRET_ACCESS_KEY;
+  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) return null;
+  return new Bun.S3Client({
+    endpoint: buildVhostEndpoint(endpoint, bucket),
+    region: Bun.env.S3_REGION || "auto",
+    accessKeyId,
+    secretAccessKey,
+    virtualHostedStyle: true,
+  });
+}
+
+function parseJsonCol<T>(val: unknown, fallback: T): T {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === "string") {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return val as T;
+}
+
+function formatRecordingRow(r: Record<string, any>) {
+  return {
+    id: String(r.id),
+    source: String(r.source),
+    deviceSn: r.device_sn ?? null,
+    deviceFileId: r.device_file_id !== null && r.device_file_id !== undefined ? Number(r.device_file_id) : null,
+    feishuMinuteToken: r.feishu_minute_token ?? null,
+    feishuMinuteUrl: r.feishu_minute_url ?? null,
+    feishuNoteId: r.feishu_note_id ?? null,
+    title: String(r.title),
+    recordedAt: new Date(r.recorded_at).toISOString(),
+    durationMs: Number(r.duration_ms ?? 0),
+    sizeBytes: Number(r.size_bytes ?? 0),
+    audioS3Key: r.audio_s3_key ?? null,
+    audioFormat: r.audio_format ?? null,
+    highlightsMs: parseJsonCol<number[]>(r.highlights_ms, []),
+    speakerAliases: parseJsonCol<Record<string, string>>(r.speaker_aliases, {}),
+    transcriptText: String(r.transcript_text ?? ""),
+    transcriptSegments: parseJsonCol<TranscriptSegment[]>(r.transcript_segments, []),
+    translations: parseJsonCol<Record<string, string>>(r.translations, {}),
+    aiDigest: parseJsonCol<Record<string, unknown> | null>(r.ai_digest, null),
+    sttProvider: r.stt_provider ?? null,
+    sourceLanguage: r.source_language ?? null,
+    deletedAt: r.deleted_at ? new Date(r.deleted_at).toISOString() : null,
+    revision: Number(r.revision),
+    updatedAt: new Date(r.updated_at).toISOString(),
+  };
+}
+
+function formatDeviceRow(d: Record<string, any>) {
+  return {
+    serialNumber: String(d.serial_number),
+    bleMac: d.ble_mac ?? null,
+    name: String(d.name ?? "soundcore Work"),
+    firmware: d.firmware ?? null,
+    accountId: d.account_id ?? null,
+    bindingKeyHex: d.binding_key ?? null,
+    revision: Number(d.revision),
+    updatedAt: new Date(d.updated_at).toISOString(),
+  };
+}
+
+// ── Feishu OAuth & Token Refresh Mutex ──────────────────────────────────────
+
+const FEISHU_BASE = "https://open.feishu.cn/open-apis";
+const FEISHU_SCOPES = [
+  "minutes:minutes:readonly",
+  "minutes:minutes.search:read",
+  "minutes:minutes.artifacts:read",
+  "minutes:minutes.media:read",
+  "minutes:minutes.transcript:export",
+  "drive:drive",
+  "vc:note:read",
+  "docx:document:readonly",
+  "offline_access",
+].join(" ");
+
+let refreshInFlight: Promise<string> | null = null;
+
+async function getValidFeishuToken(): Promise<{ token: string; userOpenId: string | null }> {
+  const sql = await getDb();
+  const rows = await sql`SELECT * FROM integrations WHERE provider = 'feishu' LIMIT 1`;
+  const row = rows[0];
+  if (!row || !row.access_token) {
+    throw new Error("FEISHU_NOT_CONNECTED");
+  }
+  const expiresAt = row.expires_at ? new Date(row.expires_at).getTime() : 0;
+  const stillValid = expiresAt === 0 || expiresAt - Date.now() > 5 * 60 * 1000;
+  if (stillValid) {
+    return { token: String(row.access_token), userOpenId: row.user_open_id ?? null };
+  }
+  if (!row.refresh_token || !row.app_id || !row.app_secret) {
+    throw new Error("FEISHU_TOKEN_EXPIRED");
+  }
+
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const res = await fetch(`${FEISHU_BASE}/authen/v2/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            grant_type: "refresh_token",
+            client_id: row.app_id,
+            client_secret: row.app_secret,
+            refresh_token: row.refresh_token,
+          }),
+        });
+        const data = (await res.json()) as Record<string, any>;
+        if (!res.ok || !data.access_token) {
+          throw new Error(`FEISHU_REFRESH_FAILED: ${data.error_description || data.msg || res.status}`);
+        }
+        const nextExpires = new Date(Date.now() + Number(data.expires_in || 7200) * 1000);
+        const nextRefresh = data.refresh_token || row.refresh_token;
+        await sql`
+          UPDATE integrations
+          SET access_token = ${data.access_token},
+              refresh_token = ${nextRefresh},
+              expires_at = ${nextExpires.toISOString()},
+              scopes = COALESCE(${data.scope ?? null}, scopes),
+              updated_at = now()
+          WHERE provider = 'feishu'
+        `;
+        return String(data.access_token);
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+  }
+  const refreshed = await refreshInFlight;
+  return { token: refreshed, userOpenId: row.user_open_id ?? null };
+}
+
+async function feishuFetch(path: string, token: string, init?: RequestInit): Promise<any> {
+  const res = await fetch(`${FEISHU_BASE}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    if (!res.ok) throw new Error(`Feishu HTTP ${res.status}`);
+    return text;
+  }
+  if (json && typeof json.code === "number" && json.code !== 0) {
+    const err = new Error(json.msg || `Feishu code ${json.code}`) as Error & { feishuCode?: number };
+    err.feishuCode = json.code;
+    throw err;
+  }
+  return json?.data ?? json;
+}
+
+// ── HTTP Server (Hono) ──────────────────────────────────────────────────────
+
+type Variables = {
+  sessionId: string;
+};
+
+export const app = new Hono<{ Variables: Variables }>();
+
+app.get("/health", async (c) => {
+  try {
+    const sql = await getDb();
+    await sql`SELECT 1 AS ok`;
+    const s3 = getS3();
+    return c.json({
+      ok: true,
+      service: "soundbean-api",
+      db: "ready",
+      s3: s3 ? "ready" : "unconfigured",
+      time: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    return c.json({ ok: false, error: err?.message || "db_error" }, 503);
+  }
+});
+
+// Public pairing endpoint
+app.post("/v1/pair", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const deviceName = String(body.deviceName || "SoundBean Client").slice(0, 80);
+  const platform = body.platform === "macos" ? "macos" : "ios";
+  const masterKey = typeof body.masterKey === "string" ? body.masterKey.trim() : "";
+  const inviteCode = typeof body.inviteCode === "string" ? body.inviteCode.trim().toUpperCase() : "";
+  const bootstrap = body.bootstrap === true;
+
+  const sql = await getDb();
+  const sessionId = randomUUID();
+  const rawToken = `sb_live_${randomBytes(32).toString("hex")}`;
+  const tokenHash = sha256Hex(rawToken);
+
+  const paired = await sql.begin(async (tx: any) => {
+    let authorized = false;
+    const expectedMaster = Bun.env.SOUNDBEAN_MASTER_KEY?.trim() || "";
+    if (masterKey && expectedMaster && safeEqualStrings(masterKey, expectedMaster)) {
+      authorized = true;
+    } else if (inviteCode) {
+      const consumed = await tx`
+        UPDATE pairing_invites
+        SET consumed_at = now()
+        WHERE code = ${inviteCode}
+          AND consumed_at IS NULL
+          AND expires_at > now()
+        RETURNING code
+      `;
+      if (consumed.length > 0) authorized = true;
+    } else if (bootstrap && !expectedMaster) {
+      await tx.unsafe("LOCK TABLE client_sessions IN EXCLUSIVE MODE");
+      const countRows = await tx`
+        SELECT
+          (SELECT count(*)::int FROM client_sessions) AS sessions_cnt,
+          (SELECT count(*)::int FROM recordings) AS rec_cnt,
+          (SELECT count(*)::int FROM devices) AS dev_cnt,
+          (SELECT count(*)::int FROM pairing_invites) AS inv_cnt
+      `;
+      const r = countRows[0];
+      if (
+        Number(r?.sessions_cnt ?? 1) === 0 &&
+        Number(r?.rec_cnt ?? 1) === 0 &&
+        Number(r?.dev_cnt ?? 1) === 0 &&
+        Number(r?.inv_cnt ?? 1) === 0
+      ) {
+        authorized = true;
+      }
+    }
+    if (!authorized) return false;
+    await tx`
+      INSERT INTO client_sessions (id, device_name, platform, token_hash)
+      VALUES (${sessionId}, ${deviceName}, ${platform}, ${tokenHash})
+    `;
+    return true;
+  });
+
+  if (!paired) {
+    return c.json({ ok: false, error: "invalid_or_expired_credentials" }, 401);
+  }
+
+  return c.json({
+    ok: true,
+    sessionId,
+    token: rawToken,
+    deviceName,
+    platform,
+    serverTime: new Date().toISOString(),
+  });
+});
+
+// Public Feishu OAuth browser callback
+app.get("/v1/feishu/oauth/callback", async (c) => {
+  const code = c.req.query("code") || "";
+  const state = c.req.query("state") || "";
+  if (!code || !state) {
+    return c.html("<h3>缺少飞书授权参数，请返回 SoundBean 重试。</h3>", 400);
+  }
+  const sql = await getDb();
+  const states = await sql`
+    DELETE FROM oauth_states
+    WHERE state = ${state} AND expires_at > now()
+    RETURNING redirect_uri
+  `;
+  if (states.length === 0) {
+    return c.html("<h3>授权会话已过期，请返回 SoundBean 重新发起连接。</h3>", 400);
+  }
+  const redirectUri = String(states[0].redirect_uri);
+  const cfgRows = await sql`SELECT app_id, app_secret FROM integrations WHERE provider = 'feishu' LIMIT 1`;
+  const appId = cfgRows[0]?.app_id || Bun.env.FEISHU_APP_ID || "";
+  const appSecret = cfgRows[0]?.app_secret || Bun.env.FEISHU_APP_SECRET || "";
+  if (!appId || !appSecret) {
+    return c.html("<h3>未配置飞书 App ID / Secret。</h3>", 400);
+  }
+
+  const tokenRes = await fetch(`${FEISHU_BASE}/authen/v2/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      client_id: appId,
+      client_secret: appSecret,
+      code,
+      redirect_uri: redirectUri,
+    }),
+  });
+  const tokenJson = (await tokenRes.json()) as Record<string, any>;
+  if (!tokenRes.ok || !tokenJson.access_token) {
+    const safeErr = escapeHtml(String(tokenJson.error_description || tokenJson.msg || tokenRes.status));
+    return c.html(`<h3>飞书令牌交换失败：${safeErr}</h3>`, 400);
+  }
+
+  let userOpenId: string | null = null;
+  let userName: string | null = null;
+  try {
+    const info = await feishuFetch("/authen/v1/user_info", tokenJson.access_token);
+    userOpenId = info?.open_id ?? null;
+    userName = info?.name ?? null;
+  } catch {}
+
+  const expiresAt = new Date(Date.now() + Number(tokenJson.expires_in || 7200) * 1000);
+  await sql`
+    INSERT INTO integrations (provider, app_id, app_secret, user_open_id, user_name, access_token, refresh_token, expires_at, scopes, updated_at)
+    VALUES ('feishu', ${appId}, ${appSecret}, ${userOpenId}, ${userName}, ${tokenJson.access_token}, ${tokenJson.refresh_token ?? null}, ${expiresAt.toISOString()}, ${tokenJson.scope ?? FEISHU_SCOPES}, now())
+    ON CONFLICT (provider) DO UPDATE SET
+      app_id = EXCLUDED.app_id,
+      app_secret = EXCLUDED.app_secret,
+      user_open_id = COALESCE(EXCLUDED.user_open_id, integrations.user_open_id),
+      user_name = COALESCE(EXCLUDED.user_name, integrations.user_name),
+      access_token = EXCLUDED.access_token,
+      refresh_token = COALESCE(EXCLUDED.refresh_token, integrations.refresh_token),
+      expires_at = EXCLUDED.expires_at,
+      scopes = EXCLUDED.scopes,
+      updated_at = now()
+  `;
+
+  const safeUser = userName ? `（${escapeHtml(String(userName))}）` : "";
+  return c.html(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SoundBean · 飞书已连接</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#fcfcfc;color:#1c1c1c;display:flex;align-items:center;justify-content:center;min-height:90vh;margin:0;text-align:center}a{display:inline-block;margin-top:18px;padding:12px 24px;border-radius:999px;background:#1c1c1c;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div><h2>飞书妙记已连接${safeUser}</h2><p>你的 iPhone 与 Mac 现已共享飞书妙记同步权限。</p><a href="soundbean://feishu-connected">返回 SoundBean</a></div></body></html>`);
+});
+
+// Auth middleware for all /v1/* endpoints below
+app.use("/v1/*", async (c, next) => {
+  const header = c.req.header("Authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (!token) return c.json({ ok: false, error: "unauthorized" }, 401);
+  const hash = sha256Hex(token);
+  const sql = await getDb();
+  const rows = await sql`
+    UPDATE client_sessions
+    SET last_seen_at = now()
+    WHERE token_hash = ${hash}
+    RETURNING id
+  `;
+  if (rows.length === 0) return c.json({ ok: false, error: "session_revoked" }, 401);
+  c.set("sessionId", String(rows[0].id));
+  await next();
+});
+
+app.post("/v1/pair/invite", async (c) => {
+  const sql = await getDb();
+  const sessionId = c.get("sessionId");
+  const code = generateInviteCode(8);
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+  await sql`DELETE FROM pairing_invites WHERE expires_at <= now() OR consumed_at IS NOT NULL`;
+  await sql`
+    INSERT INTO pairing_invites (code, created_by, expires_at)
+    VALUES (${code}, ${sessionId}, ${expiresAt.toISOString()})
+  `;
+  const origin = resolvePublicOrigin(
+    c.req.url,
+    { host: c.req.header("host") },
+    Bun.env.PUBLIC_ORIGIN || Bun.env.RAILWAY_PUBLIC_DOMAIN
+  );
+  const pairUrl = `soundbean://pair?endpoint=${encodeURIComponent(origin)}&invite=${encodeURIComponent(code)}`;
+  return c.json({ ok: true, code, pairUrl, endpoint: origin, expiresAt: expiresAt.toISOString() });
+});
+
+app.get("/v1/sessions", async (c) => {
+  const sql = await getDb();
+  const currentId = c.get("sessionId");
+  const rows = await sql`
+    SELECT id, device_name, platform, last_seen_at, created_at
+    FROM client_sessions
+    ORDER BY last_seen_at DESC
+  `;
+  return c.json({
+    ok: true,
+    currentSessionId: currentId,
+    sessions: rows.map((r: any) => ({
+      id: String(r.id),
+      deviceName: String(r.device_name),
+      platform: String(r.platform),
+      isCurrent: String(r.id) === currentId,
+      lastSeenAt: new Date(r.last_seen_at).toISOString(),
+      createdAt: new Date(r.created_at).toISOString(),
+    })),
+  });
+});
+
+app.delete("/v1/sessions/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  if (id.toLowerCase() === c.get("sessionId").toLowerCase()) {
+    return c.json({ ok: false, error: "cannot_revoke_current_session" }, 400);
+  }
+  const sql = await getDb();
+  await sql`DELETE FROM client_sessions WHERE id = ${id}`;
+  return c.json({ ok: true });
+});
+
+// ── D3200 Devices & 0B/8B Key Vault ─────────────────────────────────────────
+
+app.put("/v1/devices/:sn", async (c) => {
+  const sn = c.req.param("sn").trim().toLowerCase();
+  if (!sn || sn.length > 64) return c.json({ ok: false, error: "invalid_sn" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const bleMac = typeof body.bleMac === "string" ? body.bleMac.trim().toUpperCase() : null;
+  const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 80) : "soundcore Work";
+  const firmware = typeof body.firmware === "string" ? body.firmware.trim().slice(0, 32) : null;
+  const accountId = typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim().slice(0, 128) : null;
+  let bindingKey: string | null = null;
+  if (typeof body.bindingKeyHex === "string" && body.bindingKeyHex.trim()) {
+    const cleaned = body.bindingKeyHex.trim().replace(/^0x/i, "").replace(/[\s:-]/g, "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleaned)) {
+      return c.json({ ok: false, error: "binding_key_must_be_32_bytes_hex" }, 400);
+    }
+    bindingKey = cleaned;
+  }
+
+  const sql = await getDb();
+  const existing = await sql`SELECT * FROM devices WHERE serial_number = ${sn} LIMIT 1`;
+  if (existing.length > 0) {
+    const ex = existing[0];
+    const nextMac = bleMac ?? ex.ble_mac;
+    const nextFw = firmware ?? ex.firmware;
+    const nextAcc = accountId ?? ex.account_id;
+    const nextKey = bindingKey ?? ex.binding_key;
+    if (
+      nextMac === ex.ble_mac &&
+      name === ex.name &&
+      nextFw === ex.firmware &&
+      nextAcc === ex.account_id &&
+      nextKey === ex.binding_key
+    ) {
+      return c.json({ ok: true, device: formatDeviceRow(ex) });
+    }
+  }
+  const rows = await sql`
+    INSERT INTO devices (serial_number, ble_mac, name, firmware, account_id, binding_key, revision, updated_at)
+    VALUES (${sn}, ${bleMac}, ${name}, ${firmware}, ${accountId}, ${bindingKey}, nextval('sync_revision_seq'), now())
+    ON CONFLICT (serial_number) DO UPDATE SET
+      ble_mac = COALESCE(EXCLUDED.ble_mac, devices.ble_mac),
+      name = EXCLUDED.name,
+      firmware = COALESCE(EXCLUDED.firmware, devices.firmware),
+      account_id = COALESCE(EXCLUDED.account_id, devices.account_id),
+      binding_key = COALESCE(EXCLUDED.binding_key, devices.binding_key),
+      revision = nextval('sync_revision_seq'),
+      updated_at = now()
+    RETURNING *
+  `;
+  return c.json({ ok: true, device: formatDeviceRow(rows[0]) });
+});
+
+// ── Incremental Sync ────────────────────────────────────────────────────────
+
+app.get("/v1/sync", async (c) => {
+  const since = Math.max(0, Number(c.req.query("since") || "0") || 0);
+  const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") || "100") || 100));
+  const sql = await getDb();
+
+  const recordings = await sql`
+    SELECT * FROM recordings
+    WHERE revision > ${since}
+    ORDER BY revision ASC
+    LIMIT ${limit + 1}
+  `;
+  const hasMore = recordings.length > limit;
+  const page = hasMore ? recordings.slice(0, limit) : recordings;
+
+  let nextSince = since;
+  let devices: any[];
+  if (hasMore) {
+    nextSince = Number(page[page.length - 1].revision);
+    devices = await sql`
+      SELECT * FROM devices
+      WHERE revision > ${since} AND revision <= ${nextSince}
+      ORDER BY revision ASC
+    `;
+  } else {
+    devices = await sql`
+      SELECT * FROM devices
+      WHERE revision > ${since}
+      ORDER BY revision ASC
+    `;
+    const maxRec = page.length > 0 ? Number(page[page.length - 1].revision) : since;
+    const maxDev = devices.length > 0 ? Number(devices[devices.length - 1].revision) : since;
+    nextSince = Math.max(since, maxRec, maxDev);
+  }
+  const currentRevision = nextSince;
+
+  const feishuRows = await sql`
+    SELECT app_id, user_open_id, user_name, expires_at, scopes, (access_token <> '') AS has_token
+    FROM integrations WHERE provider = 'feishu' LIMIT 1
+  `;
+  const f = feishuRows[0];
+
+  return c.json({
+    ok: true,
+    devices: devices.map(formatDeviceRow),
+    recordings: page.map(formatRecordingRow),
+    feishu: {
+      connected: Boolean(f?.has_token),
+      appId: f?.app_id || Bun.env.FEISHU_APP_ID || null,
+      userOpenId: f?.user_open_id ?? null,
+      userName: f?.user_name ?? null,
+      expiresAt: f?.expires_at ? new Date(f.expires_at).toISOString() : null,
+      scopes: f?.scopes ?? null,
+    },
+    currentRevision,
+    nextSince,
+    hasMore,
+  });
+});
+
+// ── Recordings & S3 Presigned Media ─────────────────────────────────────────
+
+async function upsertRecording(sql: InstanceType<typeof Bun.SQL>, id: string, body: Record<string, any>) {
+  const source = body.source === "feishu_minutes" ? "feishu_minutes" : "d3200";
+  const deviceSn = typeof body.deviceSn === "string" && body.deviceSn.trim() ? body.deviceSn.trim().toLowerCase() : null;
+  const deviceFileId = typeof body.deviceFileId === "number" && Number.isFinite(body.deviceFileId) ? Math.trunc(body.deviceFileId) : null;
+  const feishuMinuteToken = typeof body.feishuMinuteToken === "string" && body.feishuMinuteToken.trim() ? body.feishuMinuteToken.trim() : null;
+  const feishuMinuteUrl = typeof body.feishuMinuteUrl === "string" && body.feishuMinuteUrl.trim() ? body.feishuMinuteUrl.trim() : null;
+  const feishuNoteId = typeof body.feishuNoteId === "string" && body.feishuNoteId.trim() ? body.feishuNoteId.trim() : null;
+  const title = (typeof body.title === "string" && body.title.trim() ? body.title.trim() : "未命名录音").slice(0, 200);
+  const recordedAt = body.recordedAt ? new Date(body.recordedAt) : new Date();
+  const safeRecordedAt = Number.isNaN(recordedAt.getTime()) ? new Date() : recordedAt;
+  const durationMs = Math.max(0, Math.trunc(Number(body.durationMs || 0)));
+  const sizeBytes = Math.max(0, Math.trunc(Number(body.sizeBytes || 0)));
+  const rawS3Key = typeof body.audioS3Key === "string" && body.audioS3Key.trim() ? body.audioS3Key.trim() : null;
+  const rawFormat = typeof body.audioFormat === "string" && body.audioFormat.trim() ? body.audioFormat.trim().toLowerCase().replace(/^\./, "") : null;
+  if (rawFormat && !ALLOWED_AUDIO_EXTS.has(rawFormat)) {
+    throw Object.assign(new Error("unsupported_audio_ext"), { statusCode: 400 });
+  }
+  const audioFormat = rawFormat;
+  const transcriptText = typeof body.transcriptText === "string" ? body.transcriptText : "";
+  const transcriptSegments = Array.isArray(body.transcriptSegments) ? body.transcriptSegments : [];
+  const speakerAliasesPatch = body.speakerAliases && typeof body.speakerAliases === "object" ? body.speakerAliases : {};
+  const translations = body.translations && typeof body.translations === "object" ? body.translations : {};
+  const aiDigest = body.aiDigest && typeof body.aiDigest === "object" ? body.aiDigest : null;
+  const sttProvider = typeof body.sttProvider === "string" ? body.sttProvider : null;
+  const sourceLanguage = typeof body.sourceLanguage === "string" ? body.sourceLanguage : null;
+  const baseRevision = typeof body.baseRevision === "number" && Number.isFinite(body.baseRevision) ? body.baseRevision : null;
+
+  return await sql.begin(async (tx: any) => {
+    // Locate existing row by id, (device_sn, device_file_id), or feishu_minute_token
+    let existingRows = await tx`SELECT * FROM recordings WHERE id = ${id} FOR UPDATE`;
+    if (existingRows.length === 0 && deviceSn && deviceFileId !== null) {
+      existingRows = await tx`
+        SELECT * FROM recordings
+        WHERE device_sn = ${deviceSn} AND device_file_id = ${deviceFileId}
+        FOR UPDATE
+      `;
+    }
+    if (existingRows.length === 0 && feishuMinuteToken) {
+      existingRows = await tx`
+        SELECT * FROM recordings
+        WHERE feishu_minute_token = ${feishuMinuteToken}
+        FOR UPDATE
+      `;
+    }
+
+    if (existingRows.length > 0) {
+      const ex = existingRows[0];
+      const targetId = String(ex.id);
+      if (rawS3Key && !isValidRecordingS3Key(targetId, rawS3Key) && !isValidRecordingS3Key(id, rawS3Key)) {
+        throw Object.assign(new Error("invalid_audio_s3_key"), { statusCode: 400 });
+      }
+      const isStalePush = baseRevision !== null && baseRevision < Number(ex.revision);
+      const mergedHighlights = mergeNumberArrays(parseJsonCol(ex.highlights_ms, []), body.highlightsMs);
+      const mergedAliases = sanitizeSpeakerAliases(
+        parseJsonCol<Record<string, string>>(ex.speaker_aliases, {}),
+        speakerAliasesPatch
+      );
+      const mergedTranslations = {
+        ...parseJsonCol<Record<string, string>>(ex.translations, {}),
+        ...translations,
+      };
+      const exText = String(ex.transcript_text ?? "");
+      const exSegs = parseJsonCol<TranscriptSegment[]>(ex.transcript_segments, []);
+      const exDigest = parseJsonCol<Record<string, unknown> | null>(ex.ai_digest, null);
+
+      const nextTitle = (!isStalePush && body.title !== undefined) ? title : String(ex.title);
+      const nextText = (!isStalePush && transcriptText.trim()) ? transcriptText : (exText || transcriptText);
+      const nextSegs = (!isStalePush && transcriptSegments.length > 0) ? transcriptSegments : (exSegs.length > 0 ? exSegs : transcriptSegments);
+      const nextDigest = (!isStalePush && aiDigest) ? aiDigest : (exDigest ?? aiDigest);
+
+      const updated = await tx`
+        UPDATE recordings SET
+          title = ${nextTitle},
+          device_sn = COALESCE(${deviceSn}, device_sn),
+          device_file_id = COALESCE(${deviceFileId}, device_file_id),
+          feishu_minute_token = COALESCE(${feishuMinuteToken}, feishu_minute_token),
+          feishu_minute_url = COALESCE(${feishuMinuteUrl}, feishu_minute_url),
+          feishu_note_id = COALESCE(${feishuNoteId}, feishu_note_id),
+          duration_ms = CASE WHEN ${durationMs} > 0 THEN ${durationMs} ELSE duration_ms END,
+          size_bytes = CASE WHEN ${sizeBytes} > 0 THEN ${sizeBytes} ELSE size_bytes END,
+          audio_s3_key = COALESCE(audio_s3_key, ${rawS3Key}),
+          audio_format = COALESCE(audio_format, ${audioFormat}),
+          highlights_ms = ${JSON.stringify(mergedHighlights)}::jsonb,
+          speaker_aliases = ${JSON.stringify(mergedAliases)}::jsonb,
+          transcript_text = ${nextText},
+          transcript_segments = ${JSON.stringify(nextSegs)}::jsonb,
+          translations = ${JSON.stringify(mergedTranslations)}::jsonb,
+          ai_digest = ${nextDigest ? JSON.stringify(nextDigest) : null}::jsonb,
+          stt_provider = COALESCE(${sttProvider}, stt_provider),
+          source_language = COALESCE(${sourceLanguage}, source_language),
+          deleted_at = NULL,
+          revision = nextval('sync_revision_seq'),
+          updated_at = now()
+        WHERE id = ${targetId}
+        RETURNING *
+      `;
+      return updated[0];
+    }
+
+    if (rawS3Key && !isValidRecordingS3Key(id, rawS3Key)) {
+      throw Object.assign(new Error("invalid_audio_s3_key"), { statusCode: 400 });
+    }
+    const cleanAliases = sanitizeSpeakerAliases({}, speakerAliasesPatch);
+    const highlights = mergeNumberArrays([], body.highlightsMs);
+    const inserted = await tx`
+      INSERT INTO recordings (
+        id, source, device_sn, device_file_id, feishu_minute_token, feishu_minute_url, feishu_note_id,
+        title, recorded_at, duration_ms, size_bytes, audio_s3_key, audio_format,
+        highlights_ms, speaker_aliases, transcript_text, transcript_segments,
+        translations, ai_digest, stt_provider, source_language, revision, updated_at
+      ) VALUES (
+        ${id}, ${source}, ${deviceSn}, ${deviceFileId}, ${feishuMinuteToken}, ${feishuMinuteUrl}, ${feishuNoteId},
+        ${title}, ${safeRecordedAt.toISOString()}, ${durationMs}, ${sizeBytes}, ${rawS3Key}, ${audioFormat},
+        ${JSON.stringify(highlights)}::jsonb, ${JSON.stringify(cleanAliases)}::jsonb,
+        ${transcriptText}, ${JSON.stringify(transcriptSegments)}::jsonb,
+        ${JSON.stringify(translations)}::jsonb, ${aiDigest ? JSON.stringify(aiDigest) : null}::jsonb,
+        ${sttProvider}, ${sourceLanguage}, nextval('sync_revision_seq'), now()
+      )
+      RETURNING *
+    `;
+    return inserted[0];
+  });
+}
+
+app.put("/v1/recordings/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) {
+    return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const sql = await getDb();
+  try {
+    const row = await upsertRecording(sql, id, body);
+    return c.json({ ok: true, recording: formatRecordingRow(row) });
+  } catch (err: any) {
+    if (err?.statusCode === 400) {
+      return c.json({ ok: false, error: err.message }, 400);
+    }
+    throw err;
+  }
+});
+
+app.delete("/v1/recordings/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  const sql = await getDb();
+  const rows = await sql`
+    UPDATE recordings
+    SET deleted_at = now(),
+        audio_s3_key = NULL,
+        revision = nextval('sync_revision_seq'),
+        updated_at = now()
+    WHERE id = ${id} AND deleted_at IS NULL
+    RETURNING audio_s3_key
+  `;
+  const s3Key = rows[0]?.audio_s3_key;
+  if (s3Key) {
+    const s3 = getS3();
+    if (s3) {
+      try {
+        await s3.delete(String(s3Key));
+      } catch {}
+    }
+  }
+  return c.json({ ok: true });
+});
+
+app.post("/v1/recordings/:id/upload-url", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) {
+    return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  }
+  const s3 = getS3();
+  if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const ext = String(body.ext || "ogg").toLowerCase().replace(/^\./, "");
+  if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+    return c.json({ ok: false, error: "unsupported_audio_ext" }, 400);
+  }
+  const sizeBytes = Number(body.sizeBytes || 0);
+  if (sizeBytes > 512 * 1024 * 1024) {
+    return c.json({ ok: false, error: "file_too_large" }, 413);
+  }
+
+  const key = `recordings/${id}/audio.${ext}`;
+  const uploadUrl = s3.presign(key, { method: "PUT", expiresIn: 1800 });
+  return c.json({ ok: true, key, ext, uploadUrl, expiresIn: 1800 });
+});
+
+app.get("/v1/recordings/:id/play-url", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  const sql = await getDb();
+  const rows = await sql`SELECT audio_s3_key, source, feishu_minute_token FROM recordings WHERE id = ${id} AND deleted_at IS NULL LIMIT 1`;
+  if (rows.length === 0) return c.json({ ok: false, error: "not_found" }, 404);
+  const row = rows[0];
+
+  if (row.audio_s3_key) {
+    const s3 = getS3();
+    if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
+    const playUrl = s3.presign(String(row.audio_s3_key), { method: "GET", expiresIn: 3600 });
+    return c.json({ ok: true, source: "s3", playUrl, expiresIn: 3600 });
+  }
+
+  if (row.feishu_minute_token) {
+    try {
+      const { token } = await getValidFeishuToken();
+      const media = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(row.feishu_minute_token)}/media`, token);
+      const downloadUrl = media?.download_url;
+      if (downloadUrl) {
+        return c.json({ ok: true, source: "feishu", playUrl: downloadUrl, expiresIn: 1800 });
+      }
+    } catch (err: any) {
+      return c.json({ ok: false, error: err?.message || "feishu_media_unavailable", feishuCode: err?.feishuCode }, 403);
+    }
+  }
+
+  return c.json({ ok: false, error: "audio_not_uploaded" }, 404);
+});
+
+// ── Feishu Minutes Integration Endpoints ────────────────────────────────────
+
+app.post("/v1/feishu/config", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const appId = String(body.appId || "").trim();
+  const appSecret = String(body.appSecret || "").trim();
+  if (!appId || !appSecret) {
+    return c.json({ ok: false, error: "missing_app_credentials" }, 400);
+  }
+  const sql = await getDb();
+  await sql`
+    INSERT INTO integrations (provider, app_id, app_secret, updated_at)
+    VALUES ('feishu', ${appId}, ${appSecret}, now())
+    ON CONFLICT (provider) DO UPDATE SET
+      app_id = EXCLUDED.app_id,
+      app_secret = EXCLUDED.app_secret,
+      updated_at = now()
+  `;
+  return c.json({ ok: true, appId });
+});
+
+app.post("/v1/feishu/oauth/start", async (c) => {
+  const sql = await getDb();
+  const rows = await sql`SELECT app_id, app_secret FROM integrations WHERE provider = 'feishu' LIMIT 1`;
+  const appId = rows[0]?.app_id || Bun.env.FEISHU_APP_ID || "";
+  const appSecret = rows[0]?.app_secret || Bun.env.FEISHU_APP_SECRET || "";
+  if (!appId || !appSecret) {
+    return c.json({ ok: false, error: "feishu_app_not_configured" }, 400);
+  }
+  const origin = resolvePublicOrigin(
+    c.req.url,
+    { host: c.req.header("host") },
+    Bun.env.PUBLIC_ORIGIN || Bun.env.RAILWAY_PUBLIC_DOMAIN
+  );
+  const redirectUri = `${origin}/v1/feishu/oauth/callback`;
+  const state = randomBytes(20).toString("hex");
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+  await sql`DELETE FROM oauth_states WHERE expires_at <= now()`;
+  await sql`
+    INSERT INTO oauth_states (state, redirect_uri, expires_at)
+    VALUES (${state}, ${redirectUri}, ${expiresAt.toISOString()})
+  `;
+
+  const authUrl = new URL("https://accounts.feishu.cn/open-apis/authen/v1/authorize");
+  authUrl.searchParams.set("client_id", appId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("scope", FEISHU_SCOPES);
+  authUrl.searchParams.set("state", state);
+
+  return c.json({ ok: true, authorizeUrl: authUrl.toString(), redirectUri });
+});
+
+app.post("/v1/feishu/token", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const accessToken = String(body.accessToken || "").trim();
+  if (!accessToken) return c.json({ ok: false, error: "missing_access_token" }, 400);
+
+  let userOpenId = typeof body.userOpenId === "string" ? body.userOpenId.trim() : null;
+  let userName = typeof body.userName === "string" ? body.userName.trim() : null;
+  try {
+    const info = await feishuFetch("/authen/v1/user_info", accessToken);
+    userOpenId = info?.open_id || userOpenId;
+    userName = info?.name || userName;
+  } catch {}
+
+  const appId = typeof body.appId === "string" ? body.appId.trim() : (Bun.env.FEISHU_APP_ID || "");
+  const refreshToken = typeof body.refreshToken === "string" && body.refreshToken.trim() ? body.refreshToken.trim() : null;
+  const expiresSec = Math.max(300, Number(body.expiresIn || 7200));
+  const expiresAt = new Date(Date.now() + expiresSec * 1000);
+
+  const sql = await getDb();
+  await sql`
+    INSERT INTO integrations (provider, app_id, user_open_id, user_name, access_token, refresh_token, expires_at, scopes, updated_at)
+    VALUES ('feishu', ${appId}, ${userOpenId}, ${userName}, ${accessToken}, ${refreshToken}, ${expiresAt.toISOString()}, ${body.scopes ?? FEISHU_SCOPES}, now())
+    ON CONFLICT (provider) DO UPDATE SET
+      app_id = CASE WHEN ${appId} <> '' THEN ${appId} ELSE integrations.app_id END,
+      user_open_id = COALESCE(${userOpenId}, integrations.user_open_id),
+      user_name = COALESCE(${userName}, integrations.user_name),
+      access_token = EXCLUDED.access_token,
+      refresh_token = COALESCE(EXCLUDED.refresh_token, integrations.refresh_token),
+      expires_at = EXCLUDED.expires_at,
+      updated_at = now()
+  `;
+  return c.json({ ok: true, userOpenId, userName, expiresAt: expiresAt.toISOString() });
+});
+
+app.delete("/v1/feishu", async (c) => {
+  const sql = await getDb();
+  await sql`
+    UPDATE integrations
+    SET access_token = '', refresh_token = NULL, expires_at = NULL, updated_at = now()
+    WHERE provider = 'feishu'
+  `;
+  return c.json({ ok: true });
+});
+
+async function fetchAndIngestOneMinute(
+  sql: InstanceType<typeof Bun.SQL>,
+  token: string,
+  minuteToken: string
+) {
+  const metaResp = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(minuteToken)}`, token);
+  const minute = metaResp?.minute ?? metaResp ?? {};
+  let artifacts: Record<string, any> = {};
+  try {
+    artifacts = (await feishuFetch(
+      `/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/artifacts`,
+      token
+    )) ?? {};
+  } catch {}
+
+  let rawTranscript = "";
+  if (typeof artifacts.transcript === "string") {
+    rawTranscript = artifacts.transcript;
+  } else {
+    try {
+      const tr = await feishuFetch(
+        `/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/transcript`,
+        token
+      );
+      if (typeof tr === "string") rawTranscript = tr;
+      else if (typeof tr?.transcript === "string") rawTranscript = tr.transcript;
+    } catch {}
+  }
+
+  const parsed = parseFeishuTranscriptText(rawTranscript);
+  const createTimeMs = Number(minute.create_time || 0) > 1e11
+    ? Number(minute.create_time)
+    : Number(minute.create_time || 0) * 1000;
+  const recordedAt = createTimeMs > 0 ? new Date(createTimeMs) : new Date();
+  const durationMs = Number(minute.duration || 0) > 100000
+    ? Number(minute.duration)
+    : Number(minute.duration || 0) * 1000;
+
+  const aiDigest: Record<string, unknown> | null =
+    artifacts.summary || artifacts.todos || artifacts.chapters || artifacts.keywords
+      ? {
+          provider: "feishu_minutes",
+          summary: artifacts.summary ?? "",
+          todos: Array.isArray(artifacts.todos) ? artifacts.todos : [],
+          chapters: Array.isArray(artifacts.chapters) ? artifacts.chapters : [],
+          keywords: Array.isArray(artifacts.keywords) ? artifacts.keywords : [],
+        }
+      : null;
+
+  const row = await upsertRecording(sql, randomUUID(), {
+    source: "feishu_minutes",
+    feishuMinuteToken: minuteToken,
+    feishuMinuteUrl: minute.url || `https://feishu.cn/minutes/${minuteToken}`,
+    feishuNoteId: minute.note_id ?? artifacts.note_id ?? null,
+    title: minute.title || `飞书妙记 ${minuteToken.slice(-6)}`,
+    recordedAt: recordedAt.toISOString(),
+    durationMs,
+    transcriptText: parsed.fullText,
+    transcriptSegments: parsed.segments,
+    aiDigest,
+    sttProvider: "feishu",
+  });
+  return formatRecordingRow(row);
+}
+
+app.post("/v1/feishu/minutes/sync", async (c) => {
+  let auth: { token: string; userOpenId: string | null };
+  try {
+    auth = await getValidFeishuToken();
+  } catch (err: any) {
+    return c.json({ ok: false, error: err?.message || "feishu_not_connected" }, 400);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const explicitInputs: string[] = Array.isArray(body.minuteTokens) ? body.minuteTokens : [];
+  if (typeof body.minuteUrlOrToken === "string" && body.minuteUrlOrToken.trim()) {
+    explicitInputs.push(body.minuteUrlOrToken.trim());
+  }
+
+  const tokenSet = new Set<string>();
+  for (const item of explicitInputs) {
+    const parsed = extractMinuteToken(String(item));
+    if (parsed) tokenSet.add(parsed);
+  }
+
+  if (tokenSet.size === 0) {
+    const openId = auth.userOpenId;
+    const query = typeof body.query === "string" && body.query.trim() ? body.query.trim() : undefined;
+    const searchBodies: Array<Record<string, any>> = [];
+    if (query) {
+      searchBodies.push({ query });
+    } else if (openId) {
+      searchBodies.push({ filter: { owner_ids: [openId] } });
+      searchBodies.push({ filter: { participant_ids: [openId] } });
+    } else {
+      const end = new Date();
+      const start = new Date(end.getTime() - 29 * 24 * 3600 * 1000);
+      searchBodies.push({ filter: { start_time: Math.floor(start.getTime() / 1000), end_time: Math.floor(end.getTime() / 1000) } });
+    }
+
+    for (const reqBody of searchBodies) {
+      try {
+        const res = await feishuFetch("/minutes/v1/minutes/search?page_size=20", auth.token, {
+          method: "POST",
+          body: JSON.stringify(reqBody),
+        });
+        const items = Array.isArray(res?.items) ? res.items : Array.isArray(res?.minutes) ? res.minutes : [];
+        for (const it of items) {
+          const tk = it?.token || it?.minute_token || extractMinuteToken(String(it?.url || ""));
+          if (tk) tokenSet.add(String(tk));
+        }
+      } catch (err: any) {
+        if (searchBodies.length === 1) {
+          return c.json({ ok: false, error: err?.message || "feishu_search_failed", feishuCode: err?.feishuCode }, 502);
+        }
+      }
+    }
+  }
+
+  const sql = await getDb();
+  const synced: any[] = [];
+  const permissionDenied: string[] = [];
+  const errors: Array<{ minuteToken: string; error: string }> = [];
+
+  for (const tk of [...tokenSet].slice(0, 30)) {
+    try {
+      const rec = await fetchAndIngestOneMinute(sql, auth.token, tk);
+      synced.push(rec);
+    } catch (err: any) {
+      if (err?.feishuCode === 2091005) {
+        permissionDenied.push(tk);
+      } else {
+        errors.push({ minuteToken: tk, error: err?.message || "failed" });
+      }
+    }
+  }
+
+  return c.json({ ok: true, syncedCount: synced.length, synced, permissionDenied, errors });
+});
+
+app.post("/v1/feishu/minutes/:token/apply-permission", async (c) => {
+  const minuteToken = extractMinuteToken(c.req.param("token"));
+  if (!minuteToken) return c.json({ ok: false, error: "invalid_minute_token" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  const perm = body.perm === "edit" ? "edit" : "view";
+  try {
+    const { token } = await getValidFeishuToken();
+    await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/permissions/apply`, token, {
+      method: "POST",
+      body: JSON.stringify({ perm }),
+    });
+    return c.json({ ok: true, minuteToken, perm });
+  } catch (err: any) {
+    return c.json({ ok: false, error: err?.message || "apply_permission_failed", feishuCode: err?.feishuCode }, 502);
+  }
+});
+
+app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  const sql = await getDb();
+  const rows = await sql`SELECT * FROM recordings WHERE id = ${id} AND deleted_at IS NULL LIMIT 1`;
+  if (rows.length === 0) return c.json({ ok: false, error: "not_found" }, 404);
+  const rec = rows[0];
+  if (!rec.audio_s3_key) return c.json({ ok: false, error: "audio_not_in_cloud" }, 400);
+  const maxDriveUploadBytes = 20 * 1024 * 1024;
+  if (Number(rec.size_bytes || 0) > maxDriveUploadBytes) {
+    return c.json({ ok: false, error: "audio_exceeds_20mb_upload_all_limit" }, 413);
+  }
+
+  const s3 = getS3();
+  if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
+
+  let auth: { token: string; userOpenId: string | null };
+  try {
+    auth = await getValidFeishuToken();
+  } catch (err: any) {
+    return c.json({ ok: false, error: err?.message || "feishu_not_connected" }, 400);
+  }
+
+  try {
+    const s3File = s3.file(String(rec.audio_s3_key));
+    const audioBytes = await s3File.arrayBuffer();
+    if (audioBytes.byteLength > maxDriveUploadBytes) {
+      return c.json({ ok: false, error: "audio_exceeds_20mb_upload_all_limit" }, 413);
+    }
+    const ext = ALLOWED_AUDIO_EXTS.has(String(rec.audio_format || "").toLowerCase())
+      ? String(rec.audio_format).toLowerCase()
+      : "ogg";
+    const fileName = `${String(rec.title || "recording").replace(/[\\/:*?"<>|]/g, "_")}.${ext}`;
+
+    // Upload audio file directly to Feishu Drive root explorer (`parent_node: ""`)
+    const form = new FormData();
+    form.append("file_name", fileName);
+    form.append("parent_type", "explorer");
+    form.append("parent_node", "");
+    form.append("size", String(audioBytes.byteLength));
+    form.append("file", new Blob([audioBytes]), fileName);
+
+    const upRes = await fetch(`${FEISHU_BASE}/drive/v1/files/upload_all`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      body: form,
+    });
+    const upJson = (await upRes.json().catch(() => ({}))) as Record<string, any>;
+    const fileToken = upJson?.data?.file_token;
+    if (!upRes.ok || !fileToken) {
+      return c.json({ ok: false, error: upJson?.msg || "feishu_drive_upload_failed" }, 502);
+    }
+
+    const minData = await feishuFetch("/minutes/v1/minutes/upload", auth.token, {
+      method: "POST",
+      body: JSON.stringify({ file_token: fileToken }),
+    });
+    const minuteUrl = minData?.minute_url || minData?.url || "";
+    const minuteToken = minData?.minute_token || extractMinuteToken(String(minuteUrl));
+
+    const updated = await sql`
+      UPDATE recordings SET
+        feishu_minute_token = COALESCE(${minuteToken}, feishu_minute_token),
+        feishu_minute_url = COALESCE(${minuteUrl || null}, feishu_minute_url),
+        revision = nextval('sync_revision_seq'),
+        updated_at = now()
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    return c.json({
+      ok: true,
+      minuteToken,
+      minuteUrl,
+      recording: formatRecordingRow(updated[0]),
+    });
+  } catch (err: any) {
+    return c.json({ ok: false, error: err?.message || "feishu_push_failed", feishuCode: err?.feishuCode }, 502);
+  }
+});
+
+// Start HTTP listener when run as main entry (Railway Bun Function & local bun run)
+if (import.meta.main) {
+  const port = Number(Bun.env.PORT || 3000);
+  Bun.serve({
+    port,
+    hostname: "0.0.0.0",
+    fetch: app.fetch,
+  });
+  console.log(`[soundbean-api] listening on 0.0.0.0:${port}`);
+}

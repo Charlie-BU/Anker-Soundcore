@@ -1,0 +1,116 @@
+name: SoundBean
+fileGroups: [Config]
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    GENERATE_INFOPLIST_FILE: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+targets:
+  SoundBean:
+    type: application
+    platform: iOS
+    sources: [SoundBean]
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    entitlements:
+      path: Config/iOS.entitlements
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: SoundBean
+        PRODUCT_NAME: SoundBean
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(SOUNDBEAN_APP_ID)"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    info:
+      path: SoundBean/Info-iOS.plist
+      properties:
+        CFBundleDisplayName: 安克录音豆
+        CFBundleURLTypes:
+          - CFBundleURLName: "$(PRODUCT_BUNDLE_IDENTIFIER).url"
+            CFBundleURLSchemes: [soundbean]
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
+        NSBluetoothAlwaysUsageDescription: "连接并管理你的安克 AI 录音豆（D3200），同步电量、实时音频与离线录音。"
+        NSBluetoothPeripheralUsageDescription: "连接并管理你的安克 AI 录音豆（D3200）。"
+        NSLocalNetworkUsageDescription: "连接录音豆开启的本地 Wi-Fi SoftAP 热点，高速批量导出录音。"
+        NSSpeechRecognitionUsageDescription: "在设备端离线转写录音豆录制的音频。"
+        NSSupportsLiveActivities: true
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  SoundBeanMac:
+    type: application
+    platform: macOS
+    sources: [SoundBean]
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    entitlements:
+      path: Config/macOS.entitlements
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: SoundBean
+        PRODUCT_NAME: SoundBean
+        PRODUCT_BUNDLE_IDENTIFIER: "$(SOUNDBEAN_APP_ID).mac"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: SoundBean/Info-macOS.plist
+      properties:
+        CFBundleDisplayName: 安克录音豆
+        CFBundleURLTypes:
+          - CFBundleURLName: "$(PRODUCT_BUNDLE_IDENTIFIER).url"
+            CFBundleURLSchemes: [soundbean]
+        NSBluetoothAlwaysUsageDescription: "连接并管理你的安克 AI 录音豆（D3200），同步电量、实时音频与离线录音。"
+        NSLocalNetworkUsageDescription: "连接录音豆开启的本地 Wi-Fi SoftAP 热点，高速批量导出录音。"
+        NSSpeechRecognitionUsageDescription: "在 Mac 本地离线转写录音豆录制的音频。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  SoundBeanTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: SoundBeanMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.soundbean.personal.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SoundBean.app/Contents/MacOS/SoundBean"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  SoundBean:
+    build:
+      targets:
+        SoundBean: all
+  SoundBeanMac:
+    build:
+      targets:
+        SoundBeanMac: all
+        SoundBeanTests: [test]
+    test:
+      targets: [SoundBeanTests]

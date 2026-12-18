@@ -1,0 +1,3 @@
+SOUNDBEAN_APP_ID = app.soundbean.personal
+#include? "../Signing.local.xcconfig"
+#include? "Signing.local.xcconfig"
