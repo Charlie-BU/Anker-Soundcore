@@ -94,6 +94,9 @@ describe("soundbean-api contracts", () => {
     const recRes = await app.request("https://soundbean.local/v1/recordings/not-a-uuid", { method: "DELETE" });
     expect(recRes.status).toBe(401);
 
+    const resetRes = await app.request("https://soundbean.local/v1/factory-reset", { method: "POST" });
+    expect(resetRes.status).toBe(401);
+
     const oauthMissing = await app.request("https://soundbean.local/v1/feishu/oauth/callback");
     expect(oauthMissing.status).toBe(400);
     expect(await oauthMissing.text()).toContain("缺少飞书授权参数");

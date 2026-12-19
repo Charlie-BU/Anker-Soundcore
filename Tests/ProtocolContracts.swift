@@ -789,6 +789,8 @@ enum ProtocolContractChecks {
 
         KeychainStore.clearCloudSession(appSupportDirectory: tempDir)
         try expect(KeychainStore.loadCloudSession(appSupportDirectory: tempDir) == nil, "Cleared cloud session returns nil")
+        KeychainStore.clearAllVaultItems(appSupportDirectory: tempDir)
+        try expect(KeychainStore.loadDeviceAuth(serialNumber: "3200007f1d05d78f", appSupportDirectory: tempDir) == nil, "clearAllVaultItems wipes all saved 0B/8B keys")
     }
 }
 

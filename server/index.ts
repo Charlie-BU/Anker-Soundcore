@@ -717,6 +717,38 @@ app.delete("/v1/sessions/:id", async (c) => {
   return c.json({ ok: true });
 });
 
+app.post("/v1/factory-reset", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
+  if (body.confirm !== "FACTORY_RESET") {
+    return c.json({ ok: false, error: "confirmation_required" }, 400);
+  }
+  const sql = await getDb();
+  const s3 = getS3();
+  const keys = new Set<string>();
+  const dbRows = await sql`SELECT audio_s3_key FROM recordings WHERE audio_s3_key IS NOT NULL`;
+  for (const r of dbRows) {
+    if (r?.audio_s3_key) keys.add(String(r.audio_s3_key));
+  }
+  if (s3) {
+    let continuationToken: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const listed = await s3.list(continuationToken ? { maxKeys: 1000, continuationToken } : { maxKeys: 1000 }).catch(() => null);
+      for (const obj of listed?.contents ?? []) {
+        if (obj?.key) keys.add(String(obj.key));
+      }
+      if (!listed?.isTruncated || !listed?.nextContinuationToken) break;
+      continuationToken = listed.nextContinuationToken;
+    }
+    for (const k of keys) {
+      await s3.delete(k).catch(() => {});
+    }
+  }
+  await sql.unsafe("TRUNCATE TABLE recordings, devices, integrations, client_sessions, pairing_invites, oauth_states RESTART IDENTITY CASCADE");
+  await sql.unsafe("ALTER SEQUENCE sync_revision_seq RESTART WITH 1");
+  feishuArchiveCooldownUntil.clear();
+  return c.json({ ok: true, deletedS3Objects: keys.size });
+});
+
 // ── D3200 Devices & 0B/8B Key Vault ─────────────────────────────────────────
 
 app.put("/v1/devices/:sn", async (c) => {

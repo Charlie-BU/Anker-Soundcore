@@ -354,6 +354,9 @@ final class RecordingStore {
     private var isLoading = false
 
     init(baseDirectory: URL? = nil) {
+        if baseDirectory == nil {
+            KeychainStore.purgeOrphanKeychainOnFreshInstallIfNeeded()
+        }
         let dir = baseDirectory ?? KeychainStore.defaultAppSupportDirectory()
         self.baseDirectory = dir
         self.recordingsDirectory = dir.appendingPathComponent("Recordings", isDirectory: true)

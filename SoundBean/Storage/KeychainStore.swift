@@ -29,7 +29,44 @@ enum KeychainStore {
 
     private static let cloudSessionAccount = "cloud.railway.session"
     private static let deviceAuthPrefix = "d3200.auth."
+    private static let freshInstallSentinelKey = "app.soundbean.install_sentinel.v1"
     private static let vaultLock = NSLock()
+
+    /// Purges orphan Keychain items (`app.soundbean.vault`) after a clean app uninstall/wipe + reinstall,
+    /// while preserving credentials on in-place app updates where `library.json` already exists.
+    static func purgeOrphanKeychainOnFreshInstallIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: freshInstallSentinelKey) else { return }
+        let libraryURL = defaultAppSupportDirectory().appendingPathComponent("library.json")
+        if !FileManager.default.fileExists(atPath: libraryURL.path) {
+            clearAllVaultItems()
+        }
+        defaults.set(true, forKey: freshInstallSentinelKey)
+    }
+
+    /// Wipes all saved Railway sessions and D3200 `0B/8B` binding keys in the target vault.
+    static func clearAllVaultItems(appSupportDirectory: URL? = nil) {
+        let dir = appSupportDirectory ?? defaultAppSupportDirectory()
+        vaultLock.lock()
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(".vault.json"))
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("cloud_session.json"))
+        vaultLock.unlock()
+
+        guard !isIsolatedDirectory(appSupportDirectory) else { return }
+        #if os(macOS)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+        ]
+        #else
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+        ]
+        #endif
+        _ = SecItemDelete(query as CFDictionary)
+    }
 
     // MARK: - Cloud Session
 
