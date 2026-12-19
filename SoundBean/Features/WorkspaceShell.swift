@@ -4,15 +4,25 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case bean = "录音豆"
     case feishu = "飞书妙记"
+    case highlighted = "重点星标"
     case pendingSync = "待同步"
-    case highlighted = "★ 重点"
 
     var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .all: "tray.full"
+        case .bean: "waveform.circle"
+        case .feishu: "sparkles.rectangle.stack"
+        case .highlighted: "star"
+        case .pendingSync: "arrow.triangle.2.circlepath"
+        }
+    }
 }
 
-/// Adaptive root shell:
-/// - **iOS / iPadOS compact**: Single-hand `NavigationStack` with floating Liquid Glass bottom dock.
-/// - **macOS & wide iPad**: 3-column `NavigationSplitView` desktop workspace with keyboard shortcuts.
+/// Adaptive root workspace shell:
+/// - **macOS 26**: 2-column `NavigationSplitView` (keeps native `toggleSidebar` pure circle) with an internal master-detail split for Library and full-canvas layouts for Communication, Device, and Settings.
+/// - **iOS 26**: Single-hand `NavigationStack` with cohesive floating Liquid Glass bottom bar.
 struct WorkspaceShell: View {
     @Bindable var workspace: BeanWorkspace
     @State private var filter: LibraryFilter = .all
@@ -24,9 +34,9 @@ struct WorkspaceShell: View {
         let pendingPair = workspace.pendingPairConfirmation
         Group {
             #if os(macOS)
-            macSplitShell
+            macDesktopShell
             #else
-            iosSingleHandShell
+            iosMobileShell
             #endif
         }
         .beanStyle()
@@ -37,7 +47,7 @@ struct WorkspaceShell: View {
         .sheet(isPresented: $workspace.isShowingScanner) {
             ScanSheetView(workspace: workspace)
                 #if os(macOS)
-                .frame(minWidth: 420, idealWidth: 460, minHeight: 460, idealHeight: 560)
+                .frame(minWidth: 440, idealWidth: 480, minHeight: 460, idealHeight: 540)
                 #endif
         }
         .confirmAction(
@@ -57,7 +67,7 @@ struct WorkspaceShell: View {
                 do {
                     let creds = try await CloudPairing.pair(endpoint: pending.endpoint, inviteCode: pending.inviteCode)
                     workspace.syncEngine.adoptSession(creds)
-                    workspace.showNotice("已成功配对并连接云端工作区！")
+                    workspace.showNotice("已连接云端工作区")
                 } catch {
                     workspace.showError(error.localizedDescription)
                 }
@@ -78,58 +88,46 @@ struct WorkspaceShell: View {
         }
     }
 
-    // MARK: - macOS 3-Column Workspace
+    // MARK: - macOS 26 Desktop Workspace
 
     #if os(macOS)
-    private var macSplitShell: some View {
+    private var macDesktopShell: some View {
         NavigationSplitView {
-            List {
-                Section {
-                    macSidebarDeviceCard
-                }
-                Section("录音库") {
-                    ForEach(LibraryFilter.allCases) { item in
-                        Button {
-                            workspace.selectedTab = .library
-                            filter = item
-                        } label: {
-                            HStack {
-                                Text(item.rawValue)
-                                    .fontWeight(workspace.selectedTab == .library && filter == item ? .semibold : .regular)
-                                Spacer()
-                                Text("\(count(for: item))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(Palette.inkSecondary)
-                            }
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(
-                            workspace.selectedTab == .library && filter == item
-                                ? Palette.raised.opacity(0.75)
-                                : Color.clear
-                        )
-                    }
-                }
-                Section("工作台") {
-                    sidebarTabRow(.communication)
-                    sidebarTabRow(.device)
-                    sidebarTabRow(.settings)
-                }
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 210, ideal: 235, max: 280)
-        } content: {
+            macSidebar
+                .navigationSplitViewColumnWidth(min: 236, ideal: 256, max: 292)
+        } detail: {
             Group {
                 switch workspace.selectedTab {
                 case .library:
-                    LibraryView(
-                        workspace: workspace,
-                        filter: $filter,
-                        searchText: $searchText,
-                        embeddedInSplit: true
-                    )
+                    HStack(spacing: 0) {
+                        LibraryView(
+                            workspace: workspace,
+                            filter: $filter,
+                            searchText: $searchText,
+                            embeddedInSplit: true
+                        )
+                        .frame(width: 376)
+
+                        Rectangle()
+                            .fill(Palette.hairline)
+                            .frame(width: 1)
+                            .ignoresSafeArea()
+
+                        if let selectedId = workspace.selectedRecordingId,
+                           workspace.store.recording(byId: selectedId) != nil {
+                            RecordingStudioView(workspace: workspace, recordingId: selectedId)
+                                .id(selectedId)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            BlankSlate(
+                                symbol: "waveform",
+                                title: "选择一条录音或飞书妙记",
+                                hint: "支持句子级毫秒回跳、星标重点定位、端侧 AI 结构化纪要与飞书妙记双向同步。"
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Palette.app)
+                        }
+                    }
                 case .communication:
                     CommunicationView(workspace: workspace)
                 case .device:
@@ -138,69 +136,99 @@ struct WorkspaceShell: View {
                     SettingsView(workspace: workspace)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 320, ideal: 370, max: 480)
-        } detail: {
-            if workspace.selectedTab == .library {
-                if let selectedId = workspace.selectedRecordingId,
-                   workspace.store.recording(byId: selectedId) != nil {
-                    RecordingStudioView(workspace: workspace, recordingId: selectedId)
-                        .id(selectedId)
-                } else {
-                    BlankSlate(
-                        symbol: "waveform",
-                        title: "选择一条录音或妙记",
-                        hint: "支持点击任意句子毫秒级回跳、星标重点定位、AI 结构化纪要与飞书妙记推送。"
-                    )
-                }
-            } else {
-                if let selectedId = workspace.selectedRecordingId,
-                   workspace.store.recording(byId: selectedId) != nil {
-                    RecordingStudioView(workspace: workspace, recordingId: selectedId)
-                        .id(selectedId)
-                } else {
-                    BlankSlate(
-                        symbol: "sparkles",
-                        title: "安克录音豆工作台",
-                        hint: "快捷键：⌘R 开始/停止录音 · ⌘M 标记重点 ★ · ⌘⇧S 云端同步"
-                    )
+            .navigationTitle(macDetailTitle)
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    let capturing = workspace.isCapturingAudio
+                    Button {
+                        Task { @MainActor in
+                            if capturing {
+                                await workspace.stopActiveCapture()
+                            } else if workspace.ble.isConnected {
+                                await workspace.startBeanRecording()
+                            } else {
+                                workspace.isShowingScanner = true
+                            }
+                        }
+                    } label: {
+                        Label(
+                            capturing ? "停止收音" : (workspace.ble.isConnected ? "开始录音" : "连接录音豆"),
+                            systemImage: capturing ? "stop.circle.fill" : "record.circle"
+                        )
+                    }
+                    .help(capturing ? "停止当前录音/同传 (⌘R)" : (workspace.ble.isConnected ? "开始录音 (⌘R)" : "扫描连接录音豆 (⌘R)"))
+                    .keyboardShortcut("r", modifiers: [.command])
+
+                    Button {
+                        workspace.markLiveHighlight()
+                    } label: {
+                        Label("标记重点", systemImage: "star")
+                    }
+                    .help("在当前时间点添加重点星标 (⌘M)")
+                    .disabled(!workspace.isRecordingOnBean && workspace.playback.activeRecordingId == nil)
+                    .keyboardShortcut("m", modifiers: [.command])
+
+                    Button {
+                        Task { @MainActor in await workspace.syncEngine.syncNow() }
+                    } label: {
+                        Label("云端同步", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .help("立即同步 Railway 云端工作区 (⇧⌘S)")
+                    .disabled(workspace.syncEngine.isSyncing)
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
                 }
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                Button {
-                    Task { @MainActor in
-                        if workspace.isRecordingOnBean {
-                            await workspace.stopBeanRecording()
-                        } else if workspace.ble.isConnected {
-                            await workspace.startBeanRecording()
-                        } else {
-                            workspace.isShowingScanner = true
+    }
+
+    private var macDetailTitle: String {
+        switch workspace.selectedTab {
+        case .library: "安克录音豆"
+        case .communication: "双语面对面同传"
+        case .device: "录音豆硬件管理"
+        case .settings: "连接与偏好设置"
+        }
+    }
+
+    private var macSidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                macSidebarDeviceCard
+
+                VStack(alignment: .leading, spacing: 3) {
+                    macSidebarGroupHeader("录音库")
+                    ForEach(LibraryFilter.allCases) { item in
+                        macSidebarRow(
+                            title: item.rawValue,
+                            symbol: item.symbol,
+                            active: workspace.selectedTab == .library && filter == item,
+                            badgeCount: count(for: item)
+                        ) {
+                            workspace.selectedTab = .library
+                            filter = item
                         }
                     }
-                } label: {
-                    Label(
-                        workspace.isRecordingOnBean ? "停止录音" : (workspace.ble.isConnected ? "开始录音" : "连接录音豆"),
-                        systemImage: workspace.isRecordingOnBean ? "stop.circle.fill" : "record.circle"
-                    )
                 }
-                .keyboardShortcut("r", modifiers: [.command])
 
-                Button {
-                    workspace.markLiveHighlight()
-                } label: {
-                    Label("标记重点", systemImage: "star.fill")
+                VStack(alignment: .leading, spacing: 3) {
+                    macSidebarGroupHeader("工作台")
+                    ForEach([ActiveWorkspaceTab.communication, .device, .settings]) { tab in
+                        macSidebarRow(
+                            title: tab.title,
+                            symbol: tab.symbol,
+                            active: workspace.selectedTab == tab,
+                            badgeCount: nil
+                        ) {
+                            workspace.selectedTab = tab
+                        }
+                    }
                 }
-                .keyboardShortcut("m", modifiers: [.command])
-
-                Button {
-                    Task { @MainActor in await workspace.syncEngine.syncNow() }
-                } label: {
-                    Label("云端同步", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 18)
         }
+        .background(Palette.inset.opacity(0.65))
     }
 
     private var macSidebarDeviceCard: some View {
@@ -211,49 +239,86 @@ struct WorkspaceShell: View {
                 workspace.isShowingScanner = true
             }
         } label: {
-            HStack(spacing: 10) {
-                BeanGlyph(state: workspace.glyphState, size: 38)
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 11) {
+                BeanGlyph(state: workspace.glyphState, size: 40)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(workspace.ble.isConnected ? (workspace.ble.connectedDeviceName ?? "soundcore Work") : "未连接录音豆")
-                        .font(.subheadline.weight(.semibold))
+                        .font(Typo.controlStrong)
+                        .foregroundStyle(Palette.ink)
                         .lineLimit(1)
                     if workspace.ble.isConnected {
                         Text("豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)")
-                            .font(.caption2.monospacedDigit())
+                            .font(Typo.badge.monospacedDigit())
                             .foregroundStyle(Palette.inkSecondary)
+                            .lineLimit(1)
                     } else {
-                        Text("点击扫描连接 BLE")
-                            .font(.caption2)
+                        Text("点击扫描连接蓝牙")
+                            .font(Typo.badge)
                             .foregroundStyle(Palette.accentText)
+                            .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.inkTertiary)
             }
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+            .padding(12)
+            .cardSurface(radius: 13)
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressStyle())
     }
 
-    private func sidebarTabRow(_ tab: ActiveWorkspaceTab) -> some View {
-        Button {
-            workspace.selectedTab = tab
-        } label: {
-            Label(tab.title, systemImage: tab.symbol)
-                .fontWeight(workspace.selectedTab == tab ? .semibold : .regular)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
+    private func macSidebarGroupHeader(_ title: String) -> some View {
+        Text(title)
+            .font(Typo.badgeStrong)
+            .foregroundStyle(Palette.inkTertiary)
+            .padding(.horizontal, 11)
+            .padding(.bottom, 4)
+    }
+
+    private func macSidebarRow(
+        title: String,
+        symbol: String,
+        active: Bool,
+        badgeCount: Int?,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
+                    .frame(width: 22, alignment: .center)
+
+                Text(title)
+                    .font(Typo.sidebarItem(active: active))
+                    .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let badgeCount {
+                    Text("\(badgeCount)")
+                        .font(Typo.sublabel.monospacedDigit())
+                        .foregroundStyle(active ? Palette.ink : Palette.inkTertiary)
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 36)
+            .background(active ? Palette.hover : Color.clear, in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .listRowBackground(workspace.selectedTab == tab ? Palette.raised.opacity(0.75) : Color.clear)
     }
     #endif
 
-    // MARK: - iOS Single-Hand Stack + Floating Liquid Glass Dock
+    // MARK: - iOS 26 Single-Hand Stack + Cohesive Floating Liquid Glass Dock
 
     #if os(iOS)
-    private var iosSingleHandShell: some View {
+    private var iosMobileShell: some View {
         NavigationStack {
             Group {
                 switch workspace.selectedTab {
@@ -282,58 +347,76 @@ struct WorkspaceShell: View {
     }
 
     private var iosFloatingGlassDock: some View {
-        HStack(spacing: 8) {
-            dockTabButton(.library)
-            dockTabButton(.communication)
+        HStack(spacing: 4) {
+            iosDockTabItem(.library)
+            iosDockTabItem(.communication)
 
-            // Primary tactile Record / Stop / Connect pill in center
-            Button {
-                Task { @MainActor in
-                    if workspace.isRecordingOnBean || workspace.isLocalMicStreaming {
-                        await workspace.stopBeanRecording()
-                    } else if workspace.ble.isConnected {
-                        await workspace.startBeanRecording()
-                    } else {
-                        workspace.isShowingScanner = true
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(workspace.isRecordingOnBean ? Color.white : Palette.recording)
-                        .frame(width: 9, height: 9)
-                    if workspace.isRecordingOnBean, let started = workspace.recordingStartedAt {
-                        TimelineView(.periodic(from: started, by: 1)) { tick in
-                            let sec = max(0, Int(tick.date.timeIntervalSince(started)))
-                            Text(String(format: "%02d:%02d", sec / 60, sec % 60))
-                                .font(.footnote.weight(.semibold).monospacedDigit())
-                                .contentTransition(.numericText())
-                        }
-                    } else {
-                        Text(workspace.ble.isConnected ? "录音" : "连接")
-                            .font(.footnote.weight(.semibold))
-                    }
-                }
-                .foregroundStyle(workspace.isRecordingOnBean ? Color.white : Palette.ink)
-                .padding(.horizontal, 14)
-                .frame(height: 44)
-                .background(
-                    workspace.isRecordingOnBean ? Palette.recording : Color.clear,
-                    in: Capsule()
-                )
-            }
-            .plate(22, interactive: true)
-            .sensoryFeedback(.impact(weight: .medium), trigger: workspace.isRecordingOnBean)
+            iosCenterRecordButton
+                .padding(.horizontal, 4)
 
-            dockTabButton(.device)
-            dockTabButton(.settings)
+            iosDockTabItem(.device)
+            iosDockTabItem(.settings)
         }
-        .glassGroup(spacing: 6)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .glassCapsule(interactive: false)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
     }
 
-    private func dockTabButton(_ tab: ActiveWorkspaceTab) -> some View {
+    private var iosCenterRecordButton: some View {
+        let recording = workspace.isCapturingAudio
+        return Button {
+            Task { @MainActor in
+                if recording {
+                    await workspace.stopActiveCapture()
+                } else if workspace.ble.isConnected {
+                    await workspace.startBeanRecording()
+                } else {
+                    workspace.isShowingScanner = true
+                }
+            }
+        } label: {
+            Group {
+                if recording, let started = workspace.recordingStartedAt {
+                    TimelineView(.periodic(from: started, by: 1)) { tick in
+                        let sec = max(0, Int(tick.date.timeIntervalSince(started)))
+                        HStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(Color.white)
+                                .frame(width: 8, height: 8)
+                            Text(String(format: "%02d:%02d", sec / 60, sec % 60))
+                                .font(Typo.sublabelStrong.monospacedDigit())
+                                .foregroundStyle(Color.white)
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(height: 44)
+                        .background(Palette.recording, in: Capsule())
+                    }
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(Palette.ink)
+                            .frame(width: 46, height: 46)
+                        if workspace.ble.isConnected {
+                            Circle()
+                                .fill(Palette.recording)
+                                .frame(width: 15, height: 15)
+                        } else {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(Palette.onInk)
+                        }
+                    }
+                }
+            }
+        }
+        .buttonStyle(TactilePressStyle())
+        .accessibilityLabel(recording ? "停止录音" : (workspace.ble.isConnected ? "开始录音" : "扫描连接录音豆"))
+        .sensoryFeedback(.impact(weight: .medium), trigger: recording)
+    }
+
+    private func iosDockTabItem(_ tab: ActiveWorkspaceTab) -> some View {
         let active = workspace.selectedTab == tab
         return Button {
             withAnimation(reduced ? nil : BeanMotion.menu) {
@@ -341,13 +424,20 @@ struct WorkspaceShell: View {
                 workspace.selectedTab = tab
             }
         } label: {
-            Image(systemName: tab.symbol)
-                .font(.system(size: 17, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? Palette.accentText : Palette.inkSecondary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            VStack(spacing: 3) {
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 17.5, weight: active ? .semibold : .medium))
+                Text(tab.shortTitle)
+                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .background(active ? Palette.hover : Color.clear, in: Capsule())
+            .contentShape(Capsule())
         }
-        .plate(22, interactive: true, tint: active ? Palette.accent.opacity(0.14) : nil)
+        .buttonStyle(.plain)
         .accessibilityLabel(tab.title)
         .sensoryFeedback(.selection, trigger: active)
     }
@@ -359,54 +449,53 @@ struct WorkspaceShell: View {
     private var statusBanners: some View {
         VStack(spacing: 6) {
             if let err = workspace.errorBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.circle.fill")
                         .foregroundStyle(Palette.danger)
                     Text(err)
-                        .font(.footnote.weight(.medium))
+                        .font(Typo.secondaryBody)
+                        .foregroundStyle(Palette.ink)
                         .lineLimit(2)
                     Spacer(minLength: 4)
-                    Button {
+                    CircleIconButton(symbol: "xmark", label: "关闭提示", diameter: 28, iconSize: 12, glass: true) {
                         workspace.errorBanner = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.bold())
-                            .padding(6)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .plate(18, interactive: true)
-                .frame(maxWidth: 460)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 9)
+                .plate(16)
+                .frame(maxWidth: 480)
                 .transition(.unfold)
             } else if let notice = workspace.bannerMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(Palette.success)
                     Text(notice)
-                        .font(.footnote.weight(.medium))
+                        .font(Typo.secondaryBody)
+                        .foregroundStyle(Palette.ink)
                         .lineLimit(2)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .plate(18)
+                .plate(16)
                 .transition(.unfold)
             } else if workspace.syncEngine.reachability == .offline {
                 HStack(spacing: 6) {
                     Image(systemName: "icloud.slash")
-                        .font(.caption)
-                    Text("云端暂不可达，所有录音与编辑已安全保存在本地")
-                        .font(.caption)
+                        .font(Typo.sublabel)
+                    Text("云端暂不可达，所有录音与修改已保存在本地")
+                        .font(Typo.sublabel)
                 }
                 .foregroundStyle(Palette.inkSecondary)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .plate(16)
+                .padding(.vertical, 8)
+                .plate(14)
                 .transition(.unfold)
             }
         }
         .padding(.top, 8)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .animation(reduced ? nil : BeanMotion.menu, value: workspace.errorBanner)
         .animation(reduced ? nil : BeanMotion.menu, value: workspace.bannerMessage)
     }
@@ -417,11 +506,11 @@ struct WorkspaceShell: View {
 
     private func matches(_ item: RecordingItem, filter: LibraryFilter) -> Bool {
         switch filter {
-        case .all: return true
-        case .bean: return item.source == .d3200
-        case .feishu: return item.source == .feishuMinutes
-        case .pendingSync: return item.syncStatus != .synced
-        case .highlighted: return item.hasHighlights
+        case .all: true
+        case .bean: item.source == .d3200
+        case .feishu: item.source == .feishuMinutes
+        case .pendingSync: item.syncStatus != .synced
+        case .highlighted: item.hasHighlights
         }
     }
 }

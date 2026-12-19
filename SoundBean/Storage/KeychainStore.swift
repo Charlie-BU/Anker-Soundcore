@@ -23,7 +23,11 @@ struct ProviderApiKeys: Sendable, Codable, Equatable {
     var mossApiKey: String = ""
 }
 
-/// Thread-safe Apple Keychain store for Railway session tokens, D3200 `0B/8B` binding keys, and STT API keys.
+/// Thread-safe credential vault for Railway session tokens, D3200 `0B/8B` binding keys, and STT API keys.
+/// - iOS: native Data Protection Keychain (`SecItem*`).
+/// - macOS: owner-only (`0600`) `.vault.json` primary store + non-interactive (`kSecUseAuthenticationUISkip`) Keychain mirror
+///   so ad-hoc signed local rebuilds never diverge or stall on modal CDHash ACL prompts.
+/// - Isolated tests (`appSupportDirectory != defaultAppSupportDirectory()`): scoped strictly to `appSupportDirectory/.vault.json`.
 enum KeychainStore {
     static let serviceName = "app.soundbean.vault"
     static let defaultRailwayEndpoint = "https://soundbean-api-production.up.railway.app"
@@ -31,17 +35,18 @@ enum KeychainStore {
     private static let cloudSessionAccount = "cloud.railway.session"
     private static let providerKeysAccount = "ai.provider.keys"
     private static let deviceAuthPrefix = "d3200.auth."
+    private static let vaultLock = NSLock()
 
     // MARK: - Cloud Session
 
     static func loadCloudSession(appSupportDirectory: URL? = nil) -> CloudSessionCredentials? {
-        if let data = readData(account: cloudSessionAccount),
+        if let data = readData(account: cloudSessionAccount, appSupportDirectory: appSupportDirectory),
            let decoded = try? JSONDecoder().decode(CloudSessionCredentials.self, from: data),
            decoded.isValid {
             return decoded
         }
 
-        // First-launch bootstrap adoption from `~/Library/Application Support/SoundBean/cloud_session.json` if present.
+        // First-launch bootstrap adoption from `<appSupport>/cloud_session.json` if present.
         let baseDir = appSupportDirectory ?? defaultAppSupportDirectory()
         let bootstrapURL = baseDir.appendingPathComponent("cloud_session.json")
         if let raw = try? Data(contentsOf: bootstrapURL),
@@ -53,7 +58,7 @@ enum KeychainStore {
                 token: token,
                 deviceName: (json["deviceName"] as? String) ?? HostNameHelper.currentDeviceName()
             )
-            if saveCloudSession(creds) {
+            if saveCloudSession(creds, appSupportDirectory: appSupportDirectory) {
                 try? FileManager.default.removeItem(at: bootstrapURL)
             }
             return creds
@@ -62,20 +67,27 @@ enum KeychainStore {
     }
 
     @discardableResult
-    static func saveCloudSession(_ creds: CloudSessionCredentials) -> Bool {
+    static func saveCloudSession(_ creds: CloudSessionCredentials, appSupportDirectory: URL? = nil) -> Bool {
         guard let data = try? JSONEncoder().encode(creds) else { return false }
-        return writeData(data, account: cloudSessionAccount)
+        return writeData(data, account: cloudSessionAccount, appSupportDirectory: appSupportDirectory)
     }
 
-    static func clearCloudSession() {
-        deleteData(account: cloudSessionAccount)
+    static func clearCloudSession(appSupportDirectory: URL? = nil) {
+        deleteData(account: cloudSessionAccount, appSupportDirectory: appSupportDirectory)
     }
 
     // MARK: - D3200 0B/8B Binding Key Vault
 
-    static func loadDeviceAuth(serialNumber: String?) -> DeviceAuthCredentials? {
+    static func loadDeviceAuth(serialNumber: String?, appSupportDirectory: URL? = nil) -> DeviceAuthCredentials? {
         let key = normalizedSerialKey(serialNumber)
-        if let data = readData(account: deviceAuthPrefix + key),
+        if let data = readData(account: deviceAuthPrefix + key, appSupportDirectory: appSupportDirectory),
+           let creds = try? JSONDecoder().decode(DeviceAuthCredentials.self, from: data),
+           creds.isValid {
+            return creds
+        }
+        // Fallback to pre-connect `"default"` entry (e.g. btsnoop/manual key imported before 01/01 SN handshake).
+        if key != "default",
+           let data = readData(account: deviceAuthPrefix + "default", appSupportDirectory: appSupportDirectory),
            let creds = try? JSONDecoder().decode(DeviceAuthCredentials.self, from: data),
            creds.isValid {
             return creds
@@ -83,21 +95,21 @@ enum KeychainStore {
         return nil
     }
 
-    static func saveDeviceAuth(_ creds: DeviceAuthCredentials, serialNumber: String?) {
+    static func saveDeviceAuth(_ creds: DeviceAuthCredentials, serialNumber: String?, appSupportDirectory: URL? = nil) {
         guard creds.isValid, let data = try? JSONEncoder().encode(creds) else { return }
         let key = normalizedSerialKey(serialNumber)
-        _ = writeData(data, account: deviceAuthPrefix + key)
+        _ = writeData(data, account: deviceAuthPrefix + key, appSupportDirectory: appSupportDirectory)
         // Mirror to "default" so pre-01/01 handshake (when serialNumber is not yet known) can authenticate immediately.
         if key != "default" {
-            _ = writeData(data, account: deviceAuthPrefix + "default")
+            _ = writeData(data, account: deviceAuthPrefix + "default", appSupportDirectory: appSupportDirectory)
         }
     }
 
-    static func clearDeviceAuth(serialNumber: String?) {
+    static func clearDeviceAuth(serialNumber: String?, appSupportDirectory: URL? = nil) {
         let key = normalizedSerialKey(serialNumber)
-        deleteData(account: deviceAuthPrefix + key)
+        deleteData(account: deviceAuthPrefix + key, appSupportDirectory: appSupportDirectory)
         if key == "default" { return }
-        deleteData(account: deviceAuthPrefix + "default")
+        deleteData(account: deviceAuthPrefix + "default", appSupportDirectory: appSupportDirectory)
     }
 
     private static func normalizedSerialKey(_ sn: String?) -> String {
@@ -107,20 +119,20 @@ enum KeychainStore {
 
     // MARK: - AI Provider Keys
 
-    static func loadProviderKeys() -> ProviderApiKeys {
-        guard let data = readData(account: providerKeysAccount),
+    static func loadProviderKeys(appSupportDirectory: URL? = nil) -> ProviderApiKeys {
+        guard let data = readData(account: providerKeysAccount, appSupportDirectory: appSupportDirectory),
               let decoded = try? JSONDecoder().decode(ProviderApiKeys.self, from: data) else {
             return ProviderApiKeys()
         }
         return decoded
     }
 
-    static func saveProviderKeys(_ keys: ProviderApiKeys) {
+    static func saveProviderKeys(_ keys: ProviderApiKeys, appSupportDirectory: URL? = nil) {
         guard let data = try? JSONEncoder().encode(keys) else { return }
-        _ = writeData(data, account: providerKeysAccount)
+        _ = writeData(data, account: providerKeysAccount, appSupportDirectory: appSupportDirectory)
     }
 
-    // MARK: - Raw SecItem Operations
+    // MARK: - Storage Backend Routing
 
     static func defaultAppSupportDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -128,8 +140,38 @@ enum KeychainStore {
         return base.appendingPathComponent("SoundBean", isDirectory: true)
     }
 
+    private static func isIsolatedDirectory(_ dir: URL?) -> Bool {
+        guard let dir else { return false }
+        return dir.standardizedFileURL != defaultAppSupportDirectory().standardizedFileURL
+    }
+
     @discardableResult
-    private static func writeData(_ data: Data, account: String) -> Bool {
+    private static func writeData(_ data: Data, account: String, appSupportDirectory: URL?) -> Bool {
+        if isIsolatedDirectory(appSupportDirectory), let dir = appSupportDirectory {
+            return writeLocalVault(data, account: account, directory: dir)
+        }
+
+        #if os(macOS)
+        let savedVault = writeLocalVault(data, account: account, directory: defaultAppSupportDirectory())
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            query.removeValue(forKey: kSecUseAuthenticationUI as String)
+            var insert = query
+            for (k, v) in attributes { insert[k] = v }
+            status = SecItemAdd(insert as CFDictionary, nil)
+        }
+        return savedVault || status == errSecSuccess
+        #else
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -146,9 +188,35 @@ enum KeychainStore {
             status = SecItemAdd(insert as CFDictionary, nil)
         }
         return status == errSecSuccess
+        #endif
     }
 
-    private static func readData(account: String) -> Data? {
+    private static func readData(account: String, appSupportDirectory: URL?) -> Data? {
+        if isIsolatedDirectory(appSupportDirectory), let dir = appSupportDirectory {
+            return readLocalVault(account: account, directory: dir)
+        }
+
+        #if os(macOS)
+        let defaultDir = defaultAppSupportDirectory()
+        if let vaultData = readLocalVault(account: account, directory: defaultDir) {
+            return vaultData
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data {
+            _ = writeLocalVault(data, account: account, directory: defaultDir)
+            return data
+        }
+        return nil
+        #else
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -160,15 +228,100 @@ enum KeychainStore {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess else { return nil }
         return item as? Data
+        #endif
     }
 
-    private static func deleteData(account: String) {
+    private static func deleteData(account: String, appSupportDirectory: URL?) {
+        if isIsolatedDirectory(appSupportDirectory), let dir = appSupportDirectory {
+            deleteLocalVault(account: account, directory: dir)
+            return
+        }
+
+        #if os(macOS)
+        deleteLocalVault(account: account, directory: defaultAppSupportDirectory())
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+        #else
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
         ]
         _ = SecItemDelete(query as CFDictionary)
+        #endif
+    }
+
+    // MARK: - Owner-Only (`0600`) File Vault
+
+    private static func vaultFileURL(in directory: URL) -> URL {
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return directory.appendingPathComponent(".vault.json")
+    }
+
+    private static func loadVaultMap(in directory: URL) -> [String: String] {
+        let url = vaultFileURL(in: directory)
+        guard let raw = try? Data(contentsOf: url),
+              let map = try? JSONDecoder().decode([String: String].self, from: raw) else {
+            return [:]
+        }
+        return map
+    }
+
+    @discardableResult
+    private static func saveVaultMap(_ map: [String: String], in directory: URL) -> Bool {
+        guard let encoded = try? JSONEncoder().encode(map) else { return false }
+        let fm = FileManager.default
+        let targetURL = vaultFileURL(in: directory)
+        let tempURL = directory.appendingPathComponent(".vault.\(UUID().uuidString).tmp")
+        // Create temp file with 0600 permissions at birth (no 0644 window).
+        guard fm.createFile(atPath: tempURL.path, contents: encoded, attributes: [.posixPermissions: 0o600]) else {
+            return false
+        }
+        do {
+            if fm.fileExists(atPath: targetURL.path) {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: targetURL)
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            return true
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            return false
+        }
+    }
+
+    @discardableResult
+    private static func writeLocalVault(_ data: Data, account: String, directory: URL) -> Bool {
+        vaultLock.lock()
+        defer { vaultLock.unlock() }
+        var map = loadVaultMap(in: directory)
+        map[account] = data.base64EncodedString()
+        return saveVaultMap(map, in: directory)
+    }
+
+    private static func readLocalVault(account: String, directory: URL) -> Data? {
+        vaultLock.lock()
+        defer { vaultLock.unlock() }
+        guard let b64 = loadVaultMap(in: directory)[account] else { return nil }
+        return Data(base64Encoded: b64)
+    }
+
+    private static func deleteLocalVault(account: String, directory: URL) {
+        vaultLock.lock()
+        defer { vaultLock.unlock() }
+        var map = loadVaultMap(in: directory)
+        map.removeValue(forKey: account)
+        _ = saveVaultMap(map, in: directory)
     }
 }
 

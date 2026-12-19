@@ -1,11 +1,11 @@
 import SwiftUI
 
-private struct FloatingSurface: ViewModifier {
-    let radius: CGFloat
+// MARK: - Liquid Glass & Beautiful UI Surface Modifiers
+
+private struct FloatingGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
     let interactive: Bool
     let tint: Color?
-    let morphID: String?
-    let morph: Namespace.ID?
 
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -13,17 +13,13 @@ private struct FloatingSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var scale
 
-    private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-    }
-
     @ViewBuilder func body(content: Content) -> some View {
         if opaque || contrast == .increased {
             content
-                .background(tint ?? Palette.composer, in: shape)
+                .background(tint ?? Palette.surfaceRaised, in: shape)
                 .overlay(
                     shape.strokeBorder(
-                        Palette.ink.opacity(contrast == .increased ? 0.52 : 0.19),
+                        Palette.ink.opacity(contrast == .increased ? 0.5 : 0.16),
                         lineWidth: contrast == .increased ? 1 : 1 / scale
                     )
                     .allowsHitTesting(false)
@@ -34,45 +30,70 @@ private struct FloatingSurface: ViewModifier {
                 if let tint { base = base.tint(tint) }
                 return base.interactive(interactive && !reduced)
             }()
-            let panel = content
-                .background(
-                    (tint ?? Palette.composer).opacity(interactive ? 0 : 0.61),
-                    in: shape
-                )
+            content
+                .background((tint ?? Palette.surfaceRaised).opacity(interactive ? 0 : 0.58), in: shape)
                 .glassEffect(glass, in: shape)
-            if let morph, !reduced {
-                panel
-                    .glassEffectID(morphID ?? "surface", in: morph)
-                    .glassEffectTransition(.matchedGeometry)
-            } else if reduced {
-                panel
-            } else {
-                panel.glassEffectTransition(.materialize)
-            }
         } else {
-            frosted(content)
+            let dark = scheme == .dark
+            content.background {
+                shape.fill(.regularMaterial)
+                    .shadow(color: .black.opacity(dark ? 0.22 : 0.07), radius: 8, y: 2)
+                    .overlay(shape.fill((tint ?? Palette.surfaceRaised).opacity(dark ? 0.36 : 0.62)))
+                    .overlay(shape.strokeBorder(Palette.hairlineStrong, lineWidth: 1 / scale))
+                    .allowsHitTesting(false)
+            }
         }
     }
+}
 
-    private func frosted(_ content: Content) -> some View {
+private struct BuiCardModifier: ViewModifier {
+    let radius: CGFloat
+    let selected: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var scale
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let dark = scheme == .dark
-        let rim = LinearGradient(
-            colors: [
-                .white.opacity(dark ? 0.27 : 0.94),
-                .white.opacity(dark ? 0.07 : 0.20),
-                .white.opacity(dark ? 0.14 : 0.66),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        return content.background {
-            shape.fill(.regularMaterial)
-                .shadow(color: .black.opacity(dark ? 0.16 : 0.075), radius: 7, y: 2)
-                .overlay(shape.fill((tint ?? Palette.composer).opacity(dark ? 0.34 : 0.58)))
-                .overlay(shape.strokeBorder(rim, lineWidth: 1))
-                .overlay(shape.stroke(.black.opacity(dark ? 0.28 : 0.12), lineWidth: 1 / scale))
+        content
+            .background(selected ? Palette.surfaceRaised : Palette.surface, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    selected ? Palette.ink.opacity(dark ? 0.38 : 0.28) : Palette.hairline,
+                    lineWidth: selected ? 1 : max(0.75, 1 / scale)
+                )
                 .allowsHitTesting(false)
-        }
+            )
+            .shadow(
+                color: .black.opacity(dark ? 0.22 : 0.03),
+                radius: selected ? 8 : 5,
+                y: 1.5
+            )
+    }
+}
+
+private struct BuiFieldModifier: ViewModifier {
+    var compact: Bool = false
+    @Environment(\.displayScale) private var scale
+
+    private var minHeight: CGFloat {
+        #if os(macOS)
+        compact ? 36 : 40
+        #else
+        compact ? 42 : 46
+        #endif
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        content
+            .padding(.horizontal, 13)
+            .frame(minHeight: minHeight)
+            .background(Palette.inset, in: shape)
+            .overlay(
+                shape.strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale))
+                    .allowsHitTesting(false)
+            )
     }
 }
 
@@ -88,13 +109,13 @@ private struct EdgeFade: ViewModifier {
             LinearGradient(
                 stops: [
                     .init(color: Palette.app, location: 0),
-                    .init(color: Palette.app.opacity(solid ? 1 : 0.78), location: 0.59),
+                    .init(color: Palette.app.opacity(solid ? 1 : 0.82), location: 0.6),
                     .init(color: Palette.app.opacity(0), location: 1),
                 ],
                 startPoint: top ? .top : .bottom,
                 endPoint: top ? .bottom : .top
             )
-            .padding(top ? .bottom : .top, -18)
+            .padding(top ? .bottom : .top, -16)
             .ignoresSafeArea(edges: top ? .top : .bottom)
             .allowsHitTesting(false)
         }
@@ -109,7 +130,7 @@ private struct SheetSurface: ViewModifier {
         let solid = opaque || contrast == .increased
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Palette.app.opacity(solid ? 1 : 0.82).ignoresSafeArea())
+            .background(Palette.app.opacity(solid ? 1 : 0.92).ignoresSafeArea())
             .beanStyle()
             .presentationBackground(solid ? AnyShapeStyle(Palette.app) : AnyShapeStyle(.regularMaterial))
             .presentationDragIndicator(.visible)
@@ -117,29 +138,30 @@ private struct SheetSurface: ViewModifier {
 }
 
 extension View {
+    /// Root typography & monochrome tint — intentionally does NOT override `.buttonStyle(...)` globally
+    /// so macOS 26 / iOS 26 toolbars, switches, menus, and alerts retain authentic native OS geometry.
     func beanStyle() -> some View {
-        font(.body)
+        font(Typo.readingBody)
             .foregroundStyle(Palette.ink)
             .tint(Palette.accentText)
-            .buttonStyle(TouchStyle())
     }
 
-    func plate(
-        _ radius: CGFloat = 22,
-        interactive: Bool = false,
-        tint: Color? = nil,
-        morphID: String? = nil,
-        morph: Namespace.ID? = nil
-    ) -> some View {
-        modifier(FloatingSurface(radius: radius, interactive: interactive, tint: tint, morphID: morphID, morph: morph))
+    func plate(_ radius: CGFloat = 20, interactive: Bool = false, tint: Color? = nil) -> some View {
+        modifier(
+            FloatingGlassModifier(
+                shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                interactive: interactive,
+                tint: tint
+            )
+        )
     }
 
-    @ViewBuilder func glassGroup(spacing: CGFloat = 2) -> some View {
-        if #available(iOS 26, macOS 26, *) {
-            GlassEffectContainer(spacing: spacing) { self }
-        } else {
-            self
-        }
+    func glassCircle(interactive: Bool = true, tint: Color? = nil) -> some View {
+        modifier(FloatingGlassModifier(shape: Circle(), interactive: interactive, tint: tint))
+    }
+
+    func glassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        modifier(FloatingGlassModifier(shape: Capsule(), interactive: interactive, tint: tint))
     }
 
     @ViewBuilder func floatingBar<Bar: View>(_ edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
@@ -157,16 +179,18 @@ extension View {
         modifier(SheetSurface())
     }
 
-    func fieldSurface() -> some View {
-        padding(.horizontal, 14)
-            .frame(minHeight: 46)
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    func fieldSurface(compact: Bool = false) -> some View {
+        modifier(BuiFieldModifier(compact: compact))
     }
 
-    func cardSurface(radius: CGFloat = 18) -> some View {
-        background(Palette.panel, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    func cardSurface(radius: CGFloat = 14, selected: Bool = false) -> some View {
+        modifier(BuiCardModifier(radius: radius, selected: selected))
     }
 
+    /// Native Apple HIG confirmation dialog:
+    /// - macOS: centered Liquid Glass alert sheet (`Esc` cancels, never clips or mispositions).
+    /// - iOS: native Liquid Glass bottom confirmation action sheet.
+    @ViewBuilder
     func confirmAction(
         _ title: String,
         isPresented: Binding<Bool>,
@@ -176,63 +200,29 @@ extension View {
         cancel: String = "取消",
         perform: @escaping () -> Void
     ) -> some View {
-        @ViewBuilder func buttons(stacked: Bool) -> some View {
-            Button(role: .cancel) { isPresented.wrappedValue = false } label: {
-                Text(cancel)
-                    .foregroundStyle(Palette.ink)
-                    .fixedSize(horizontal: !stacked, vertical: true)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .tint(.secondary)
-
-            Button(role: destructive ? .destructive : nil) {
+        #if os(macOS)
+        alert(title, isPresented: isPresented) {
+            Button(cancel, role: .cancel) {}
+            Button(confirm, role: destructive ? .destructive : nil) {
                 perform()
-                isPresented.wrappedValue = false
-            } label: {
-                Text(confirm)
-                    .fontWeight(.medium)
-                    .foregroundStyle(Palette.app)
-                    .fixedSize(horizontal: !stacked, vertical: true)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(destructive ? Palette.danger : Palette.accentText)
-        }
-
-        return popover(isPresented: isPresented) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(verbatim: title)
-                    .font(.headline)
-                    .foregroundStyle(Palette.ink)
-                    .accessibilityAddTraits(.isHeader)
-                if let message, !message.isEmpty {
-                    ScrollView {
-                        Text(verbatim: message)
-                            .font(.subheadline)
-                            .foregroundStyle(Palette.inkSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxHeight: 154)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { buttons(stacked: false) }
-                    VStack(spacing: 8) { buttons(stacked: true) }
-                }
-                .padding(.top, 4)
+        } message: {
+            if let message, !message.isEmpty {
+                Text(message)
             }
-            .multilineTextAlignment(.leading)
-            .padding(18)
-            .frame(width: 288)
-            .presentationBackground(Palette.app.opacity(0.65))
-            .presentationCompactAdaptation(.popover)
         }
+        #else
+        confirmationDialog(title, isPresented: isPresented, titleVisibility: .visible) {
+            Button(confirm, role: destructive ? .destructive : nil) {
+                perform()
+            }
+            Button(cancel, role: .cancel) {}
+        } message: {
+            if let message, !message.isEmpty {
+                Text(message)
+            }
+        }
+        #endif
     }
 }
 
@@ -248,66 +238,514 @@ extension Binding {
     }
 }
 
-struct InkButton: ButtonStyle {
+// MARK: - Beautiful UI Control Primitives (Non-Wrapping Buttons, Pure Circles, Selects, Segmented Tabs, FlowLayout)
+
+enum BeanButtonVariant {
+    case primary
+    case secondary
+    case subtle
+    case danger
+    case recording
+}
+
+enum BeanControlSize {
+    case regular
+    case compact
+
+    var height: CGFloat {
+        #if os(macOS)
+        switch self {
+        case .regular: 38
+        case .compact: 33
+        }
+        #else
+        switch self {
+        case .regular: 44
+        case .compact: 38
+        }
+        #endif
+    }
+
+    var horizontalPadding: CGFloat {
+        switch self {
+        case .regular: 16
+        case .compact: 13
+        }
+    }
+
+    var font: Font {
+        switch self {
+        case .regular: Typo.control
+        case .compact: Typo.controlCompact
+        }
+    }
+
+    var strongFont: Font {
+        switch self {
+        case .regular: Typo.controlStrong
+        case .compact: Typo.controlCompactStrong
+        }
+    }
+
+    var iconSize: CGFloat {
+        #if os(macOS)
+        switch self {
+        case .regular: 14
+        case .compact: 13
+        }
+        #else
+        switch self {
+        case .regular: 15
+        case .compact: 13.5
+        }
+        #endif
+    }
+}
+
+/// Non-wrapping Beautiful UI action button (`--b-r-control: 9pt`, monochrome primary, crisp hairline secondary).
+/// Guarantees single-line rendering (never wraps mid-word or stacks vertically).
+struct BeanButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var variant: BeanButtonVariant = .secondary
+    var size: BeanControlSize = .regular
+    var busy: Bool = false
+    var fullWidth: Bool = false
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.displayScale) private var scale
+
+    private var foreground: Color {
+        guard enabled else { return Palette.inkTertiary }
+        switch variant {
+        case .primary: return Palette.onInk
+        case .secondary: return Palette.ink
+        case .subtle: return Palette.inkSecondary
+        case .danger: return Palette.danger
+        case .recording: return .white
+        }
+    }
+
+    private var background: Color {
+        guard enabled else { return Palette.canvas }
+        switch variant {
+        case .primary: return Palette.ink
+        case .secondary: return Palette.surface
+        case .subtle: return Palette.canvas
+        case .danger: return Palette.danger.opacity(0.10)
+        case .recording: return Palette.recording
+        }
+    }
+
+    private var border: Color {
+        guard enabled else { return Palette.hairline }
+        switch variant {
+        case .primary, .recording: return .clear
+        case .secondary: return Palette.hairlineStrong
+        case .subtle: return Palette.hairline
+        case .danger: return Palette.danger.opacity(0.28)
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(foreground)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: size.iconSize, weight: .medium))
+                }
+                Text(title)
+                    .font(variant == .primary || variant == .recording ? size.strongFont : size.font)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, size.horizontalPadding)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: size.height)
+            .background(background, in: shape)
+            .overlay(
+                shape.strokeBorder(border, lineWidth: max(0.75, 1 / scale))
+                    .allowsHitTesting(false)
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(TactilePressStyle())
+        .fixedSize(horizontal: !fullWidth, vertical: false)
+    }
+}
+
+struct TactilePressStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = enabled && configuration.isPressed
         configuration.label
-            .font(.headline)
-            .padding(.horizontal, 18)
-            .frame(minHeight: 46)
-            .foregroundStyle(enabled ? Palette.app : Palette.inkSecondary)
-            .background(enabled ? Palette.ink : Palette.inset, in: Capsule())
-            .opacity(enabled && configuration.isPressed ? 0.85 : 1)
-            .animation(reduced ? nil : BeanMotion.press, value: configuration.isPressed)
+            .scaleEffect(pressed && !reduced ? 0.97 : 1)
+            .opacity(enabled ? (pressed ? 0.82 : 1) : 0.48)
+            .animation(reduced ? nil : BeanMotion.press, value: pressed)
     }
 }
 
-struct IconButton: View {
-    var symbol: String
-    var label: String
-    var size: CGFloat = 17
-    var action: () -> Void
+/// Strictly pure circular (`Circle()`) icon button (`width == height`) — never stretches into a vertical or oblong pill.
+struct CircleIconButton: View {
+    let symbol: String
+    let label: String
+    var diameter: CGFloat = {
+        #if os(macOS)
+        return 36
+        #else
+        return 42
+        #endif
+    }()
+    var iconSize: CGFloat = 15.5
+    var prominent: Bool = false
+    var glass: Bool = false
+    var tint: Color? = nil
+    let action: () -> Void
 
-    init(_ symbol: String, _ label: String, size: CGFloat = 17, action: @escaping () -> Void) {
-        self.symbol = symbol
-        self.label = label
-        self.size = size
-        self.action = action
-    }
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: size, weight: .medium))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                .font(.system(size: iconSize, weight: prominent ? .semibold : .medium))
+                .foregroundStyle(prominent ? Palette.onInk : (tint ?? Palette.ink))
+                .frame(width: diameter, height: diameter)
+                .background {
+                    if prominent {
+                        Circle().fill(tint ?? Palette.ink)
+                    } else if !glass {
+                        Circle().fill(Palette.surface)
+                            .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
+                    }
+                }
+                .contentShape(Circle())
         }
+        .buttonStyle(TactilePressStyle())
+        .modifier(OptionalCircleGlassModifier(enabled: glass && !prominent))
+        .frame(width: diameter, height: diameter)
         .accessibilityLabel(label)
+        .help(label)
     }
 }
 
-struct IconMenu<Content: View>: View {
-    let symbol: String
+private struct OptionalCircleGlassModifier: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content.glassCircle(interactive: true)
+        } else {
+            content
+        }
+    }
+}
+
+/// Beautiful UI dropdown select menu replacing ugly truncated macOS bevel `Picker`s.
+struct BeanSelectMenu<Value: Hashable>: View {
+    struct Option: Identifiable {
+        let value: Value
+        let title: String
+        var subtitle: String? = nil
+        var id: Value { value }
+    }
+
     let label: String
-    @ViewBuilder let items: () -> Content
+    @Binding var selection: Value
+    let options: [Option]
+    var expandHorizontally: Bool = false
+
+    @Environment(\.displayScale) private var scale
+    @Environment(\.isEnabled) private var enabled
+
+    private var currentTitle: String {
+        options.first(where: { $0.value == selection })?.title ?? "\(selection)"
+    }
+
+    private var controlHeight: CGFloat {
+        #if os(macOS)
+        return 36
+        #else
+        return 42
+        #endif
+    }
 
     var body: some View {
-        Menu(content: items) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .medium))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        Menu {
+            ForEach(options) { opt in
+                Button {
+                    selection = opt.value
+                } label: {
+                    if opt.value == selection {
+                        Label(opt.title, systemImage: "checkmark")
+                    } else {
+                        Text(opt.title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(currentTitle)
+                    .font(Typo.control)
+                    .foregroundStyle(enabled ? Palette.ink : Palette.inkTertiary)
+                    .lineLimit(1)
+                if expandHorizontally {
+                    Spacer(minLength: 4)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Palette.inkTertiary)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: expandHorizontally ? .infinity : nil, minHeight: controlHeight)
+            .background(Palette.surface, in: shape)
+            .overlay(
+                shape.strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale))
+                    .allowsHitTesting(false)
+            )
+            .contentShape(shape)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        #if os(iOS)
-        .menuOrder(.fixed)
-        #endif
-        .frame(width: 44, height: 44)
+        .fixedSize(horizontal: !expandHorizontally, vertical: false)
         .accessibilityLabel(label)
+    }
+}
+
+/// Beautiful UI sliding segmented control replacing raw Aqua blue `Picker(.segmented)`.
+struct BeanSegmentedTabs<Value: Hashable>: View {
+    struct Segment: Identifiable {
+        let value: Value
+        let title: String
+        var count: Int? = nil
+        var id: Value { value }
+    }
+
+    @Binding var selection: Value
+    let segments: [Segment]
+    var expandEqually: Bool = false
+
+    @Namespace private var thumbSpace
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.displayScale) private var scale
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(spacing: 3) {
+            ForEach(segments) { seg in
+                let active = selection == seg.value
+                Button {
+                    withAnimation(reduced ? nil : BeanMotion.menu) {
+                        selection = seg.value
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(seg.title)
+                            .font(active ? Typo.controlStrong : Typo.control)
+                            .lineLimit(1)
+                        if let count = seg.count, count > 0 {
+                            Text("\(count)")
+                                .font(Typo.badgeStrong.monospacedDigit())
+                                .foregroundStyle(active ? Palette.inkSecondary : Palette.inkTertiary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Palette.canvas, in: Capsule())
+                        }
+                    }
+                    .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: expandEqually ? .infinity : nil, minHeight: 35)
+                    .background {
+                        if active {
+                            let thumbShape = RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            thumbShape
+                                .fill(Palette.surfaceRaised)
+                                .overlay(thumbShape.strokeBorder(Palette.hairline, lineWidth: max(0.75, 1 / scale)))
+                                .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+                                .matchedGeometryEffect(id: "seg-thumb", in: thumbSpace)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Palette.canvas, in: trackShape)
+        .overlay(trackShape.strokeBorder(Palette.hairline, lineWidth: max(0.75, 1 / scale)))
+    }
+}
+
+/// Multi-line adaptive wrapping row layout so action buttons never crush, truncate, or wrap mid-word on narrow widths.
+struct FlowRow: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        let cap = ProposedViewSize(width: maxW.isFinite ? maxW : nil, height: nil)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+        var usedW: CGFloat = 0
+
+        for sub in subviews {
+            let sz = sub.sizeThatFits(cap)
+            let clampedW = maxW.isFinite ? min(sz.width, maxW) : sz.width
+            if x > 0 && x + clampedW > maxW {
+                usedW = max(usedW, x - spacing)
+                x = 0
+                y += rowH + lineSpacing
+                rowH = 0
+            }
+            x += clampedW + spacing
+            rowH = max(rowH, sz.height)
+            usedW = max(usedW, min(maxW, x - spacing))
+        }
+        return CGSize(width: proposal.width ?? usedW, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let cap = ProposedViewSize(width: bounds.width > 0 ? bounds.width : nil, height: nil)
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+
+        for sub in subviews {
+            let sz = sub.sizeThatFits(cap)
+            let clampedW = bounds.width > 0 ? min(sz.width, bounds.width) : sz.width
+            if x > bounds.minX && x + clampedW > bounds.maxX {
+                x = bounds.minX
+                y += rowH + lineSpacing
+                rowH = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: clampedW, height: sz.height))
+            x += clampedW + spacing
+            rowH = max(rowH, sz.height)
+        }
+    }
+}
+
+// MARK: - Structured Cards, Setting Groups & Headers
+
+struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var systemImage: String? = nil
+    @ViewBuilder var accessory: () -> HeaderAccessory
+    @ViewBuilder var content: () -> Content
+
+    init(
+        _ title: String,
+        subtitle: String? = nil,
+        systemImage: String? = nil,
+        @ViewBuilder accessory: @escaping () -> HeaderAccessory = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.accessory = accessory
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(Palette.inkSecondary)
+                        .frame(width: 22)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(Typo.cardTitle)
+                        .foregroundStyle(Palette.ink)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(Typo.sublabel)
+                            .foregroundStyle(Palette.inkSecondary)
+                            .lineSpacing(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                accessory()
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 15)
+
+            Rectangle()
+                .fill(Palette.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 15) {
+                content()
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 14)
+    }
+}
+
+struct SettingRow<Control: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(Typo.rowTitle)
+                    .foregroundStyle(Palette.ink)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Typo.sublabel)
+                        .foregroundStyle(Palette.inkSecondary)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            control()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct StatusBadge: View {
+    let text: String
+    var tone: Color = Palette.inkSecondary
+    var dot: Bool = false
+
+    var body: some View {
+        HStack(spacing: 5.5) {
+            if dot {
+                Circle()
+                    .fill(tone)
+                    .frame(width: 6.5, height: 6.5)
+            }
+            Text(text)
+                .font(Typo.badge)
+                .lineLimit(1)
+        }
+        .foregroundStyle(tone)
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 4.5)
+        .background(tone.opacity(0.11), in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -324,20 +762,21 @@ struct SheetTitle<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack {
+        HStack(spacing: 10) {
             Text(text)
-                .font(.title3.bold())
+                .font(Typo.sectionTitle)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             trailing()
-            IconButton("xmark", "关闭", size: 15) { dismiss() }
-                .plate(interactive: true)
-                .accessibilityIdentifier("close-panel")
-                .disabled(busy)
+            CircleIconButton(symbol: "xmark", label: "关闭", diameter: 34, iconSize: 13.5, glass: true) {
+                dismiss()
+            }
+            .accessibilityIdentifier("close-panel")
+            .disabled(busy)
         }
-        .padding(.leading, 20)
-        .padding(.trailing, 14)
+        .padding(.horizontal, 18)
         .padding(.top, 14)
+        .padding(.bottom, 4)
     }
 }
 
@@ -347,43 +786,24 @@ struct BlankSlate: View {
     var hint: String?
 
     var body: some View {
-        VStack(spacing: 9) {
+        VStack(spacing: 10) {
             Image(systemName: symbol)
-                .font(.system(size: 28))
+                .font(.system(size: 34, weight: .regular))
                 .foregroundStyle(Palette.inkTertiary)
+                .padding(.bottom, 2)
             Text(title)
-                .font(.headline)
-            if let hint {
+                .font(Typo.sectionTitle)
+                .foregroundStyle(Palette.ink)
+            if let hint, !hint.isEmpty {
                 Text(hint)
-                    .font(.footnote)
+                    .font(Typo.secondaryBody)
                     .foregroundStyle(Palette.inkSecondary)
+                    .lineSpacing(3)
+                    .frame(maxWidth: 380)
             }
         }
         .multilineTextAlignment(.center)
-        .padding(26)
+        .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct SectionHeaderLabel: View {
-    let text: String
-    var systemImage: String?
-
-    init(_ text: String, systemImage: String? = nil) {
-        self.text = text
-        self.systemImage = systemImage
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let systemImage { Image(systemName: systemImage) }
-            Text(text).lineLimit(1)
-        }
-        .font(.footnote.weight(.medium))
-        .foregroundStyle(Palette.inkSecondary)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
-        .padding(.leading, 6)
-        .accessibilityAddTraits(.isHeader)
     }
 }

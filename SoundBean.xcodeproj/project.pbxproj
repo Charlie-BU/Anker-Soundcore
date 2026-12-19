@@ -34,7 +34,6 @@
 		4ABAB6FD3E6517D6555F2B88 /* RecordingStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93BB75E9476ADED65F7415C0 /* RecordingStudioView.swift */; };
 		518516D99CBFD7B0281C4859 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B22C9C23A1A7AC997316A3F8 /* LibraryView.swift */; };
 		52A2A630F8A15B0A840C49F4 /* RecordingLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D7548C5631BBBD2C8D157B4 /* RecordingLiveActivity.swift */; };
-		53AF3FAB174345E7F034708C /* Showcase.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD4B285118C3D11CECD69C64 /* Showcase.swift */; };
 		5BF00CAB3DE8FB88CEA6A01D /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35DE271532D8815F6E5BFA55 /* SettingsView.swift */; };
 		5C744B7D56E925150DDEDD3F /* CommunicationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7563356D983341F552FF4A3 /* CommunicationView.swift */; };
 		60DCFF228B33E20B09DA2BDC /* DeviceCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7337F38E5411FD1816B18091 /* DeviceCommands.swift */; };
@@ -63,7 +62,6 @@
 		9903B547279D8A5DB4600820 /* DeviceCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7337F38E5411FD1816B18091 /* DeviceCommands.swift */; };
 		A90CD4D47A747D047D78D12D /* ProtocolFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06B270EC87EF700CD8A38C1F /* ProtocolFrame.swift */; };
 		ACA9B9DFEDF4C72052012793 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B22C9C23A1A7AC997316A3F8 /* LibraryView.swift */; };
-		ADC05CB52F98FA96422403C9 /* Showcase.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD4B285118C3D11CECD69C64 /* Showcase.swift */; };
 		AEDBFC0DC801BC042AB3814E /* BesOtaUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA72F00374B4ECF1172563EA /* BesOtaUpdater.swift */; };
 		B222A3BB3D0C3F2EDC13149A /* SoftApExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61CAFFD17FF072056768914 /* SoftApExporter.swift */; };
 		B6AA5056ACC73A117596CFC1 /* LocalMinutesEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24D27635B110FA87BA2DA0BC /* LocalMinutesEngine.swift */; };
@@ -148,7 +146,6 @@
 		B6FD94F3966FBF3C4FD9C0C8 /* macOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = macOS.entitlements; sourceTree = "<group>"; };
 		BA0B3A094FE9326655F9A7EA /* BtsnoopParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BtsnoopParser.swift; sourceTree = "<group>"; };
 		BA72F00374B4ECF1172563EA /* BesOtaUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BesOtaUpdater.swift; sourceTree = "<group>"; };
-		BD4B285118C3D11CECD69C64 /* Showcase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Showcase.swift; sourceTree = "<group>"; };
 		BEB278F4F068A7306B3D4332 /* WorkspaceShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceShell.swift; sourceTree = "<group>"; };
 		C6B1CA00064E2E06BE202A82 /* BleFilePuller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleFilePuller.swift; sourceTree = "<group>"; };
 		CAA10875FBD2282DC9E34DED /* Surfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Surfaces.swift; sourceTree = "<group>"; };
@@ -242,7 +239,6 @@
 				68774A144952ADE0DCA2247E /* Assets.xcassets */,
 				EC3591604E346CE1CCF7EA90 /* Info-iOS.plist */,
 				2A6E081C8079239B6BCE1B81 /* Info-macOS.plist */,
-				BD4B285118C3D11CECD69C64 /* Showcase.swift */,
 				6ADABAA588B8050FFE03B2B5 /* SoundBeanApp.swift */,
 				6E5B46F84EAA5062C840B9C9 /* Audio */,
 				EBA8FDBA40B47B55787A5347 /* Cloud */,
@@ -481,7 +477,6 @@
 				80415B86C74FD7A6914E17BB /* RecordingStudioView.swift in Sources */,
 				06462647DFFBACB4C7DA9DA5 /* ScanSheetView.swift in Sources */,
 				5BF00CAB3DE8FB88CEA6A01D /* SettingsView.swift in Sources */,
-				53AF3FAB174345E7F034708C /* Showcase.swift in Sources */,
 				F634167E366D8AC66009510B /* SoftApExporter.swift in Sources */,
 				E211F6A62463F78A4077146F /* SonioxEngine.swift in Sources */,
 				19E344EB7BFF423C842EE6F7 /* SoundBeanApp.swift in Sources */,
@@ -530,7 +525,6 @@
 				4ABAB6FD3E6517D6555F2B88 /* RecordingStudioView.swift in Sources */,
 				E75F3A9C3C81CF0ED868EAD8 /* ScanSheetView.swift in Sources */,
 				7BA99CB3CF2EE853FF4266AD /* SettingsView.swift in Sources */,
-				ADC05CB52F98FA96422403C9 /* Showcase.swift in Sources */,
 				B222A3BB3D0C3F2EDC13149A /* SoftApExporter.swift in Sources */,
 				EB96F99A2369E0A5D75240BB /* SonioxEngine.swift in Sources */,
 				21083D67D2F6E55BA9A48815 /* SoundBeanApp.swift in Sources */,

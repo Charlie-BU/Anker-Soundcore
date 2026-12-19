@@ -8,8 +8,9 @@ private enum StudioContentMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Unified Live & Saved Recording Studio with 60fps `StreamingTranscriptText`, tap-segment-to-seek,
-/// speaker rename sheet, Feishu Minutes push, Markdown/SRT share, and Liquid Glass waveform + ★ pin scrubber.
+/// Editorial Recording Studio:
+/// Sliding Beautiful UI mode switcher, non-wrapping `FlowRow` studio actions,
+/// 60fps streaming transcript, tap-sentence-to-seek, speaker alias sheet, and symmetric pure-circle waveform player.
 struct RecordingStudioView: View {
     @Bindable var workspace: BeanWorkspace
     let recordingId: String
@@ -22,6 +23,7 @@ struct RecordingStudioView: View {
     @State private var userScrolledUp = false
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.displayScale) private var scale
 
     private var item: RecordingItem? {
         workspace.store.recording(byId: recordingId)
@@ -52,8 +54,7 @@ struct RecordingStudioView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         headerSection(rec)
-                        actionChipsBar(rec)
-                        modePicker
+                        studioToolbar(rec)
 
                         switch mode {
                         case .transcript:
@@ -64,11 +65,13 @@ struct RecordingStudioView: View {
                             translationSection(rec)
                         }
 
-                        Color.clear.frame(height: 12).id("studio-bottom")
+                        Color.clear.frame(height: 16).id("studio-bottom")
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 12)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
                     .padding(.bottom, 24)
+                    .frame(maxWidth: 880, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
                 .onScrollGeometryChange(for: Bool.self) { geo in
                     let remaining = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
@@ -78,17 +81,11 @@ struct RecordingStudioView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if isLiveRecordingThis && userScrolledUp {
-                        Button {
+                        BeanButton(title: "回到最新", systemImage: "arrow.down", variant: .primary, size: .compact) {
                             withAnimation(BeanMotion.menu) {
                                 proxy.scrollTo("studio-bottom", anchor: .bottom)
                             }
-                        } label: {
-                            Label("回到最新", systemImage: "arrow.down")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .frame(height: 32)
                         }
-                        .plate(16, interactive: true)
                         .padding(.bottom, 12)
                         .transition(.lift)
                     }
@@ -101,74 +98,97 @@ struct RecordingStudioView: View {
                     }
                 }
             }
+            #if os(iOS)
+            .navigationTitle("录音详情")
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .floatingBar(.bottom) {
                 scrubberDock(rec)
             }
             .background(Palette.app.ignoresSafeArea())
             .sheet(isPresented: $showingSpeakerSheet) {
                 SpeakerAliasSheet(workspace: workspace, recording: rec)
+                    #if os(macOS)
+                    .frame(minWidth: 400, idealWidth: 440, minHeight: 320, idealHeight: 420)
+                    #endif
             }
             .task(id: rec.localAudioFilename) {
                 loadWaveform(for: rec)
             }
         } else {
-            BlankSlate(symbol: "waveform.slash", title: "录音不存在或已被移除")
+            BlankSlate(symbol: "waveform.slash", title: "该记录不存在或已被移除")
         }
     }
 
-    // MARK: - Header & Action Chips
+    // MARK: - Header & Studio Toolbar
 
     private func headerSection(_ rec: RecordingItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             if editingTitle {
                 HStack(spacing: 8) {
-                    TextField("录音标题", text: $titleDraft)
+                    TextField("输入录音标题", text: $titleDraft)
                         .textFieldStyle(.plain)
-                        .font(.title3.bold())
+                        .font(Typo.sectionTitle)
                         .fieldSurface()
                         .onSubmit { commitTitle(for: rec) }
-                    Button("保存") { commitTitle(for: rec) }
-                        .buttonStyle(InkButton())
+                    BeanButton(title: "保存", variant: .primary) {
+                        commitTitle(for: rec)
+                    }
+                    BeanButton(title: "取消", variant: .subtle) {
+                        editingTitle = false
+                    }
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(rec.title)
-                        .font(.title2.bold())
+                        .font(Typo.heroTitle)
                         .foregroundStyle(Palette.ink)
                     Button {
                         titleDraft = rec.title
                         editingTitle = true
                     } label: {
                         Image(systemName: "pencil")
-                            .font(.caption)
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(Palette.inkTertiary)
+                            .padding(4)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("重命名录音")
                 }
             }
 
-            HStack(spacing: 10) {
-                Text(rec.source.badgeTitle)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(rec.source == .feishuMinutes ? Palette.feishu : Palette.accentText)
-                Text("·")
-                    .foregroundStyle(Palette.inkTertiary)
+            FlowRow(spacing: 8, lineSpacing: 6) {
+                StatusBadge(
+                    text: rec.source.badgeTitle,
+                    tone: rec.source == .feishuMinutes ? Palette.feishu : Palette.accentText
+                )
+
                 Text(rec.recordedAt.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption.monospacedDigit())
+                    .font(Typo.sublabel.monospacedDigit())
                     .foregroundStyle(Palette.inkSecondary)
+                    .padding(.vertical, 3.5)
+
                 Text("·")
+                    .font(Typo.sublabel)
                     .foregroundStyle(Palette.inkTertiary)
+                    .padding(.vertical, 3.5)
+
                 Text(rec.syncStatus.label)
-                    .font(.caption)
+                    .font(Typo.sublabel)
                     .foregroundStyle(rec.syncStatus == .synced ? Palette.success : Palette.inkSecondary)
+                    .padding(.vertical, 3.5)
 
                 if let feishuURLStr = rec.feishuMinuteUrl, let fURL = URL(string: feishuURLStr) {
                     Button {
                         openURL(fURL)
                     } label: {
-                        Label("打开飞书妙记", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Palette.feishu)
+                        HStack(spacing: 3) {
+                            Text("打开飞书妙记")
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .font(Typo.sublabelStrong)
+                        .foregroundStyle(Palette.feishu)
+                        .padding(.vertical, 3.5)
                     }
                     .buttonStyle(.plain)
                 }
@@ -186,15 +206,15 @@ struct RecordingStudioView: View {
         }
     }
 
-    private func actionChipsBar(_ rec: RecordingItem) -> some View {
+    private func studioToolbar(_ rec: RecordingItem) -> some View {
         let isTranscribing = workspace.isTranscribingIds.contains(rec.id) || workspace.mossQueue.jobsByRecordingId[rec.id] != nil
         let isSummarizing = workspace.isGeneratingMinutesIds.contains(rec.id)
         let isTranslating = workspace.isTranslatingIds.contains(rec.id)
         let isPushing = workspace.isPushingFeishuIds.contains(rec.id)
         let speakers = SpeechTextNormalizer.uniqueSpeakers(segments: rec.transcriptSegments, text: rec.transcriptText)
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 12) {
+            FlowRow(spacing: 8, lineSpacing: 8) {
                 Menu {
                     ForEach(SttProviderKind.allCases) { provider in
                         Button(provider.title) {
@@ -202,40 +222,60 @@ struct RecordingStudioView: View {
                         }
                     }
                 } label: {
-                    chipLabel(isTranscribing ? "转写中…" : "转写语音", symbol: "waveform.badge.mic", busy: isTranscribing)
+                    menuChipLabel(
+                        title: isTranscribing ? "转写中…" : "转写语音",
+                        symbol: "waveform.badge.mic",
+                        busy: isTranscribing
+                    )
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
+                .menuIndicator(.hidden)
 
-                Button {
+                BeanButton(
+                    title: isSummarizing ? "提炼中…" : "AI 纪要",
+                    systemImage: "sparkles",
+                    variant: .secondary,
+                    size: .compact,
+                    busy: isSummarizing
+                ) {
                     mode = .digest
                     Task { @MainActor in await workspace.generateMinutes(for: rec.id) }
-                } label: {
-                    chipLabel(isSummarizing ? "提炼中…" : "AI 纪要", symbol: "sparkles", busy: isSummarizing)
                 }
                 .disabled(!rec.hasTranscript || isSummarizing)
 
-                Button {
+                BeanButton(
+                    title: isTranslating ? "翻译中…" : "翻译",
+                    systemImage: "character.bubble",
+                    variant: .secondary,
+                    size: .compact,
+                    busy: isTranslating
+                ) {
                     mode = .translation
                     Task { @MainActor in await workspace.translateRecording(rec.id) }
-                } label: {
-                    chipLabel(isTranslating ? "翻译中…" : "翻译", symbol: "character.bubble", busy: isTranslating)
                 }
                 .disabled(!rec.hasTranscript || isTranslating)
 
                 if !speakers.isEmpty {
-                    Button {
+                    BeanButton(
+                        title: "说话人 (\(speakers.count))",
+                        systemImage: "person.2",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
                         showingSpeakerSheet = true
-                    } label: {
-                        chipLabel("说话人 (\(speakers.count))", symbol: "person.2")
                     }
                 }
 
                 if rec.source == .d3200 {
-                    Button {
+                    BeanButton(
+                        title: isPushing ? "推送中…" : "推至飞书妙记",
+                        systemImage: "paperplane",
+                        variant: .secondary,
+                        size: .compact,
+                        busy: isPushing
+                    ) {
                         Task { @MainActor in await workspace.pushRecordingToFeishu(rec.id) }
-                    } label: {
-                        chipLabel(isPushing ? "推送中…" : "推至飞书妙记", symbol: "paperplane", busy: isPushing)
                     }
                     .disabled(isPushing)
                 }
@@ -251,39 +291,51 @@ struct RecordingStudioView: View {
                     }
                     if let audioURL = workspace.store.localAudioURL(for: rec) {
                         ShareLink(item: audioURL) {
-                            Label("分享音频文件 (.ogg)", systemImage: "square.and.arrow.up")
+                            Label("分享音频文件", systemImage: "square.and.arrow.up")
                         }
                     }
                 } label: {
-                    chipLabel("导出分享", symbol: "square.and.arrow.up")
+                    menuChipLabel(title: "导出", symbol: "square.and.arrow.up", busy: false)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
+                .menuIndicator(.hidden)
             }
+
+            BeanSegmentedTabs(
+                selection: $mode,
+                segments: [
+                    .init(value: .transcript, title: "逐字稿", count: rec.transcriptSegments.count),
+                    .init(value: .digest, title: "AI 纪要"),
+                    .init(value: .translation, title: "译文"),
+                ],
+                expandEqually: true
+            )
         }
     }
 
-    private func chipLabel(_ title: String, symbol: String, busy: Bool = false) -> some View {
-        HStack(spacing: 5) {
+    private func menuChipLabel(title: String, symbol: String, busy: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let h = BeanControlSize.compact.height
+        return HStack(spacing: 6) {
             if busy {
                 ProgressView().controlSize(.mini)
             } else {
-                Image(systemName: symbol).font(.caption)
+                Image(systemName: symbol)
+                    .font(.system(size: BeanControlSize.compact.iconSize, weight: .medium))
             }
-            Text(title).font(.caption.weight(.medium))
+            Text(title)
+                .font(Typo.controlCompact)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.inkTertiary)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 32)
-        .plate(16, interactive: true)
-    }
-
-    private var modePicker: some View {
-        Picker("视图模式", selection: $mode) {
-            ForEach(StudioContentMode.allCases) { m in
-                Text(m.rawValue).tag(m)
-            }
-        }
-        .pickerStyle(.segmented)
+        .foregroundStyle(Palette.ink)
+        .padding(.horizontal, 13)
+        .frame(minHeight: h)
+        .background(Palette.surface, in: shape)
+        .overlay(shape.strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
     }
 
     // MARK: - Content Sections
@@ -291,25 +343,24 @@ struct RecordingStudioView: View {
     @ViewBuilder
     private func transcriptSection(_ rec: RecordingItem) -> some View {
         if !rec.highlightsMs.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(rec.highlightsMs, id: \.self) { pinMs in
-                        Button {
-                            seekAndPlay(rec: rec, targetMs: pinMs)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "star.fill")
-                                Text(RecordingItem.formatTimestamp(ms: pinMs))
-                                    .monospacedDigit()
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Palette.highlight)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(Palette.highlight.opacity(0.14), in: Capsule())
+            FlowRow(spacing: 7, lineSpacing: 7) {
+                ForEach(rec.highlightsMs, id: \.self) { pinMs in
+                    Button {
+                        seekAndPlay(rec: rec, targetMs: pinMs)
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 11))
+                            Text(RecordingItem.formatTimestamp(ms: pinMs))
+                                .monospacedDigit()
                         }
-                        .buttonStyle(.plain)
+                        .font(Typo.sublabelStrong)
+                        .foregroundStyle(Palette.highlight)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .background(Palette.highlight.opacity(0.12), in: Capsule())
                     }
+                    .buttonStyle(TactilePressStyle())
                 }
             }
         }
@@ -317,72 +368,83 @@ struct RecordingStudioView: View {
         if isLiveRecordingThis {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Circle().fill(Palette.recording).frame(width: 8, height: 8)
+                    Circle().fill(Palette.recording).frame(width: 7.5, height: 7.5)
                     Text("实时流式转写中")
-                        .font(.caption.weight(.semibold))
+                        .font(Typo.sublabelStrong)
                         .foregroundStyle(Palette.recording)
                 }
                 StreamingTranscriptText(
                     text: rec.transcriptText.isEmpty ? "正在聆听录音豆实时音频…" : rec.transcriptText,
                     isStreaming: true
                 )
-                .font(.body)
-                .lineSpacing(5)
+                .font(Typo.readingBody)
+                .lineSpacing(6)
             }
-            .padding(16)
+            .padding(18)
             .cardSurface()
         } else if !rec.transcriptSegments.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(rec.transcriptSegments) { seg in
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rec.transcriptSegments.enumerated()), id: \.element.id) { index, seg in
                     let isActiveSeg = workspace.playback.activeRecordingId == rec.id
                         && currentPlayMs >= seg.startMs && currentPlayMs < max(seg.startMs + 600, seg.endMs)
                     Button {
                         seekAndPlay(rec: rec, targetMs: seg.startMs)
                     } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 14) {
                             Text(RecordingItem.formatTimestamp(ms: seg.startMs))
-                                .font(.caption.monospacedDigit())
+                                .font(Typo.sublabel.monospacedDigit())
                                 .foregroundStyle(isActiveSeg ? Palette.accentText : Palette.inkTertiary)
-                                .frame(width: 46, alignment: .leading)
+                                .frame(width: 52, alignment: .leading)
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 if let spk = rec.displaySpeaker(for: seg.speaker) {
                                     Text(spk)
-                                        .font(.caption.weight(.semibold))
+                                        .font(Typo.controlCompactStrong)
                                         .foregroundStyle(Palette.speakerColor(for: spk))
                                 }
                                 Text(seg.text)
-                                    .font(.body)
+                                    .font(Typo.readingBody)
                                     .foregroundStyle(Palette.ink)
                                     .multilineTextAlignment(.leading)
-                                    .lineSpacing(4)
+                                    .lineSpacing(5.5)
                             }
                             Spacer(minLength: 0)
                         }
-                        .padding(12)
-                        .background(
-                            isActiveSeg ? Palette.accent.opacity(0.11) : Palette.panel,
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .background(isActiveSeg ? Palette.accent.opacity(0.08) : Color.clear)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+
+                    if index < rec.transcriptSegments.count - 1 {
+                        Rectangle()
+                            .fill(Palette.hairlineSoft)
+                            .frame(height: 1)
+                            .padding(.leading, 84)
+                    }
                 }
             }
+            .cardSurface(radius: 14)
         } else if !rec.transcriptText.isEmpty {
             Text(rec.displayTranscriptText)
-                .font(.body)
-                .lineSpacing(6)
+                .font(Typo.readingBody)
+                .lineSpacing(6.5)
                 .textSelection(.enabled)
-                .padding(16)
+                .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .cardSurface()
+                .cardSurface(radius: 14)
         } else {
-            BlankSlate(
-                symbol: "text.bubble",
-                title: "尚无逐字稿",
-                hint: "点击上方「转写语音」可在设备端离线转写，或调用 Soniox / MOSS Pro 说话人分离。"
-            )
+            VStack(spacing: 12) {
+                BlankSlate(
+                    symbol: "waveform.badge.mic",
+                    title: "尚无逐字稿",
+                    hint: "使用设备端离线语音识别或切换 Soniox / MOSS Pro 多人说话人分离。"
+                )
+                BeanButton(title: "开始离线转写", systemImage: "waveform.badge.mic", variant: .primary) {
+                    Task { @MainActor in await workspace.transcribeRecording(rec.id, overrideProvider: .apple) }
+                }
+            }
             .padding(.vertical, 24)
         }
     }
@@ -392,74 +454,67 @@ struct RecordingStudioView: View {
         if let digest = rec.aiDigest {
             VStack(alignment: .leading, spacing: 14) {
                 if !digest.summary.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("核心结论摘要", systemImage: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Palette.accentText)
+                    SettingsGroupCard("核心结论摘要", systemImage: "sparkles") {
                         Text(digest.summary)
-                            .font(.body)
-                            .lineSpacing(5)
+                            .font(Typo.readingBody)
+                            .lineSpacing(6)
                             .textSelection(.enabled)
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardSurface()
                 }
 
                 if !digest.todos.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("待办与下一步行动", systemImage: "checklist")
-                            .font(.subheadline.weight(.semibold))
-                        ForEach(digest.todos, id: \.self) { todo in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Image(systemName: "circle")
-                                    .font(.caption)
-                                    .foregroundStyle(Palette.accentText)
-                                Text(todo)
-                                    .font(.subheadline)
+                    SettingsGroupCard("待办事项", systemImage: "checklist") {
+                        VStack(alignment: .leading, spacing: 11) {
+                            ForEach(digest.todos, id: \.self) { todo in
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Image(systemName: "circle")
+                                        .font(Typo.sublabel)
+                                        .foregroundStyle(Palette.accentText)
+                                    Text(todo)
+                                        .font(Typo.readingBody)
+                                        .foregroundStyle(Palette.ink)
+                                        .lineSpacing(4)
+                                }
                             }
                         }
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardSurface()
                 }
 
                 if !digest.chapters.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("章节提纲", systemImage: "list.bullet.indent")
-                            .font(.subheadline.weight(.semibold))
-                        ForEach(digest.chapters) { ch in
-                            Button {
-                                if let ms = ch.startMs {
-                                    seekAndPlay(rec: rec, targetMs: ms)
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        if let ms = ch.startMs {
-                                            Text(RecordingItem.formatTimestamp(ms: ms))
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(Palette.accentText)
+                    SettingsGroupCard("章节提纲", systemImage: "list.bullet.indent") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(digest.chapters) { ch in
+                                Button {
+                                    if let ms = ch.startMs {
+                                        seekAndPlay(rec: rec, targetMs: ms)
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 8) {
+                                            if let ms = ch.startMs {
+                                                Text(RecordingItem.formatTimestamp(ms: ms))
+                                                    .font(Typo.badgeStrong.monospacedDigit())
+                                                    .foregroundStyle(Palette.accentText)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2.5)
+                                                    .background(Palette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 5.5))
+                                            }
+                                            Text(ch.title)
+                                                .font(Typo.rowTitle)
+                                                .foregroundStyle(Palette.ink)
                                         }
-                                        Text(ch.title)
-                                            .font(.subheadline.weight(.semibold))
+                                        if let sub = ch.summary, !sub.isEmpty {
+                                            Text(sub)
+                                                .font(Typo.secondaryBody)
+                                                .foregroundStyle(Palette.inkSecondary)
+                                        }
                                     }
-                                    if let sub = ch.summary, !sub.isEmpty {
-                                        Text(sub)
-                                            .font(.caption)
-                                            .foregroundStyle(Palette.inkSecondary)
-                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 4)
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardSurface()
                 }
             }
         } else {
@@ -467,13 +522,12 @@ struct RecordingStudioView: View {
                 BlankSlate(
                     symbol: "sparkles",
                     title: "尚未生成 AI 纪要",
-                    hint: "基于 iOS 26 / macOS 26 端侧 FoundationModels 自动提炼结论摘要、待办清单与章节提纲。"
+                    hint: "基于端侧 FoundationModels 自动提炼结论摘要、待办清单与章节提纲。"
                 )
                 if rec.hasTranscript {
-                    Button("立即生成 AI 纪要") {
+                    BeanButton(title: "立即生成 AI 纪要", systemImage: "sparkles", variant: .primary) {
                         Task { @MainActor in await workspace.generateMinutes(for: rec.id) }
                     }
-                    .buttonStyle(InkButton())
                 }
             }
             .padding(.vertical, 24)
@@ -484,37 +538,30 @@ struct RecordingStudioView: View {
     private func translationSection(_ rec: RecordingItem) -> some View {
         let targetLang = workspace.store.preferences.targetLanguage
         if let translated = rec.translations[targetLang] ?? rec.translations.values.first, !translated.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("译文 (\(targetLang))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Palette.inkSecondary)
+            SettingsGroupCard("全文译文 (\(targetLang))", systemImage: "character.bubble") {
                 Text(translated)
-                    .font(.body)
-                    .lineSpacing(5)
+                    .font(Typo.readingBody)
+                    .lineSpacing(6)
                     .textSelection(.enabled)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface()
         } else {
             VStack(spacing: 12) {
                 BlankSlate(
                     symbol: "character.bubble",
                     title: "暂无译文",
-                    hint: "使用 Apple 端侧 TranslationSession 离线翻译整篇逐字稿。"
+                    hint: "调用设备端 TranslationSession 离线翻译整篇逐字稿。"
                 )
                 if rec.hasTranscript {
-                    Button("翻译为 \(targetLang)") {
+                    BeanButton(title: "翻译为 \(targetLang)", systemImage: "character.bubble", variant: .primary) {
                         Task { @MainActor in await workspace.translateRecording(rec.id, targetLanguage: targetLang) }
                     }
-                    .buttonStyle(InkButton())
                 }
             }
             .padding(.vertical, 24)
         }
     }
 
-    // MARK: - Floating Liquid Glass Waveform & ★ Highlight Pin Scrubber
+    // MARK: - Symmetric Waveform & Pure-Circle Audio Player Dock
 
     private func scrubberDock(_ rec: RecordingItem) -> some View {
         let fraction = workspace.playback.activeRecordingId == rec.id ? workspace.playback.progressFraction : 0
@@ -524,21 +571,20 @@ struct RecordingStudioView: View {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 ZStack(alignment: .leading) {
-                    HStack(alignment: .center, spacing: 2) {
+                    HStack(alignment: .center, spacing: 2.5) {
                         ForEach(Array(bars.enumerated()), id: \.offset) { idx, amp in
                             let barFrac = Double(idx) / Double(max(1, bars.count - 1))
                             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                .fill(barFrac <= fraction ? Palette.accent : Palette.inkTertiary.opacity(0.35))
-                                .frame(height: max(4, CGFloat(amp) * 28))
+                                .fill(barFrac <= fraction ? Palette.ink : Palette.inkTertiary.opacity(0.28))
+                                .frame(height: max(4, CGFloat(amp) * 26))
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // Hardware double-tap & manual ★ highlight pins along timeline
                     ForEach(rec.highlightsMs, id: \.self) { pinMs in
                         let pinX = min(width - 6, max(6, width * CGFloat(Double(pinMs) / Double(effectiveDurationMs))))
                         Image(systemName: "star.fill")
-                            .font(.system(size: 10))
+                            .font(.system(size: 9.5))
                             .foregroundStyle(Palette.highlight)
                             .position(x: pinX, y: 5)
                     }
@@ -553,72 +599,70 @@ struct RecordingStudioView: View {
                         }
                 )
             }
-            .frame(height: 34)
+            .frame(height: 30)
 
-            HStack(spacing: 14) {
+            HStack {
                 Text(RecordingItem.formatTimestamp(ms: currentPlayMs))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(Palette.inkSecondary)
-                    .frame(width: 46, alignment: .leading)
-
                 Spacer()
+                Text(RecordingItem.formatTimestamp(ms: effectiveDurationMs))
+            }
+            .font(Typo.badge.monospacedDigit())
+            .foregroundStyle(Palette.inkTertiary)
 
-                Button {
-                    skipInStudio(rec: rec, deltaMs: -15_000)
-                } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 36, height: 36)
-                }
-
-                Button {
-                    Task { @MainActor in await workspace.togglePlayback(for: rec) }
-                } label: {
-                    Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Palette.app)
-                        .frame(width: 44, height: 44)
-                        .background(Palette.ink, in: Circle())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    skipInStudio(rec: rec, deltaMs: 15_000)
-                } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 36, height: 36)
-                }
-
-                Button {
-                    workspace.markLiveHighlight(for: rec.id)
-                } label: {
-                    Image(systemName: "star.badge.plus")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Palette.highlight)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("在当前位置标记重点星标")
-
-                Spacer()
-
+            HStack(spacing: 16) {
                 Button {
                     workspace.playback.cycleRate()
                 } label: {
                     Text(String(format: "%.2gx", workspace.playback.rate))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .background(Palette.raised, in: Capsule())
+                        .font(Typo.sublabelStrong.monospacedDigit())
+                        .foregroundStyle(Palette.ink)
+                        .frame(width: 52, height: 32)
+                        .background(Palette.canvas, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: max(0.75, 1 / scale)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressStyle())
+                .accessibilityLabel("切换播放倍速")
+
+                Spacer(minLength: 4)
+
+                CircleIconButton(symbol: "gobackward.15", label: "后退 15 秒", diameter: 38, iconSize: 16) {
+                    skipInStudio(rec: rec, deltaMs: -15_000)
+                }
+
+                CircleIconButton(
+                    symbol: isPlayingThis ? "pause.fill" : "play.fill",
+                    label: isPlayingThis ? "暂停" : "播放",
+                    diameter: 48,
+                    iconSize: 18,
+                    prominent: true
+                ) {
+                    Task { @MainActor in await workspace.togglePlayback(for: rec) }
+                }
+
+                CircleIconButton(symbol: "goforward.15", label: "前进 15 秒", diameter: 38, iconSize: 16) {
+                    skipInStudio(rec: rec, deltaMs: 15_000)
+                }
+
+                Spacer(minLength: 4)
+
+                CircleIconButton(
+                    symbol: "star.fill",
+                    label: "在当前位置标记重点",
+                    diameter: 38,
+                    iconSize: 14,
+                    tint: Palette.highlight
+                ) {
+                    workspace.markLiveHighlight(for: rec.id)
+                }
+                .frame(width: 52, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .plate(24)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .cardSurface(radius: 18, selected: true)
+        .frame(maxWidth: 720)
         .padding(.horizontal, 14)
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
     }
 
     private func skipInStudio(rec: RecordingItem, deltaMs: Int) {
@@ -658,7 +702,7 @@ struct RecordingStudioView: View {
             return
         }
         Task.detached(priority: .utility) {
-            let analyzed = WaveformAnalyzer.analyze(url: url, bucketCount: 72)
+            let analyzed = WaveformAnalyzer.analyze(url: url, bucketCount: 68)
             await MainActor.run {
                 waveformBars = analyzed
             }
@@ -668,11 +712,11 @@ struct RecordingStudioView: View {
     private static func syntheticBars(seed: String) -> [Float] {
         var h: UInt64 = 1469598103934665603
         for b in seed.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
-        return (0..<72).map { i in
+        return (0..<68).map { i in
             h = h &* 6364136223846793005 &+ 1
             let wave = Float((h >> 33) & 0xFF) / 255.0
             let env = 0.25 + 0.70 * abs(sin(Float(i) * 0.19))
-            return min(1.0, max(0.12, wave * env))
+            return min(1.0, max(0.14, wave * env))
         }
     }
 }
@@ -690,32 +734,32 @@ private struct SpeakerAliasSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             SheetTitle("重命名说话人") {
-                Button("保存") {
+                BeanButton(title: "保存", variant: .primary, size: .compact) {
                     saveAliases()
                     dismiss()
                 }
-                .font(.subheadline.weight(.semibold))
-                .padding(.trailing, 6)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(speakers, id: \.self) { spk in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text(spk)
-                                .font(.caption.weight(.semibold))
+                                .font(Typo.sublabelStrong)
                                 .foregroundStyle(Palette.speakerColor(for: spk))
-                            TextField("输入真实姓名（如：Charlie）", text: Binding(
+                            TextField("输入真实姓名", text: Binding(
                                 get: { drafts[spk] ?? recording.speakerAliases[spk] ?? "" },
                                 set: { drafts[spk] = $0 }
                             ))
                             .textFieldStyle(.plain)
+                            .font(Typo.control)
                             .fieldSurface()
                         }
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 18)
             }
         }
         .sheetSurface()
@@ -728,7 +772,6 @@ private struct SpeakerAliasSheet: View {
         workspace.store.update(recording.id, markPendingSync: true) { rec in
             for (k, v) in drafts {
                 let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Store "" tombstone when clearing an existing alias so Railway deletes it too!
                 rec.speakerAliases[k] = clean
             }
         }

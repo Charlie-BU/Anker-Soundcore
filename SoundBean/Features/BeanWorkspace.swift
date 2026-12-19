@@ -11,9 +11,9 @@ enum DeviceAuthStatus: String, Sendable, Equatable {
     var label: String {
         switch self {
         case .unknown: return "待校验"
-        case .authenticated: return "0B/8B 已鉴权"
-        case .needsBinding: return "需独立绑定或导入密钥"
-        case .failed: return "密钥被拒绝（可重新绑定）"
+        case .authenticated: return "已鉴权"
+        case .needsBinding: return "待绑定"
+        case .failed: return "鉴权失败"
         }
     }
 }
@@ -29,17 +29,26 @@ enum ActiveWorkspaceTab: String, Sendable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .library: return "录音库"
-        case .communication: return "同传对话"
-        case .device: return "录音豆"
+        case .communication: return "双语同传"
+        case .device: return "录音豆硬件"
         case .settings: return "连接与设置"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .library: return "录音库"
+        case .communication: return "同传"
+        case .device: return "录音豆"
+        case .settings: return "设置"
         }
     }
 
     var symbol: String {
         switch self {
-        case .library: return "waveform.badge.magnifyingglass"
-        case .communication: return "person.2.wave.2.fill"
-        case .device: return "capsule.portrait.fill"
+        case .library: return "waveform"
+        case .communication: return "bubble.left.and.text.bubble.right"
+        case .device: return "dot.radiowaves.left.and.right"
         case .settings: return "slider.horizontal.3"
         }
     }
@@ -141,16 +150,27 @@ final class BeanWorkspace {
 
         wireCallbacks()
 
-        if ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
-            ShowcaseFixtures.populate(into: self)
-        } else if enableNetworkMonitor {
+        if enableNetworkMonitor {
             sync.startMonitoring()
-            let keys = KeychainStore.loadProviderKeys()
+            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: recordingStore.baseDirectory)
             if !keys.mossApiKey.isEmpty {
                 mossQueue.resumePendingJobs(apiKey: keys.mossApiKey) { [weak self] _ in
                     Task { @MainActor in await self?.syncEngine.syncNow() }
                 }
             }
+        }
+    }
+
+    var isCapturingAudio: Bool {
+        isRecordingOnBean || isLocalMicStreaming
+    }
+
+    func stopActiveCapture() async {
+        if isRecordingOnBean {
+            await stopBeanRecording()
+        }
+        if isLocalMicStreaming {
+            await stopStandaloneMicConversation()
         }
     }
 
@@ -311,7 +331,7 @@ final class BeanWorkspace {
 
     func send0B8BAuthIfAvailable() async {
         let sn = deviceInfo.serialNumber.isEmpty ? store.lastConnectedSerialNumber : deviceInfo.serialNumber
-        let creds = KeychainStore.loadDeviceAuth(serialNumber: sn) ?? KeychainStore.loadDeviceAuth(serialNumber: nil)
+        let creds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: store.baseDirectory)
         guard let creds, let bindingKey = creds.bindingKey else {
             if authStatus == .unknown { authStatus = .needsBinding }
             return
@@ -348,7 +368,7 @@ final class BeanWorkspace {
         guard ble.isConnected else { return }
         do {
             try await ble.writeFrame(DeviceCommands.unbind())
-            KeychainStore.clearDeviceAuth(serialNumber: deviceInfo.serialNumber)
+            KeychainStore.clearDeviceAuth(serialNumber: deviceInfo.serialNumber, appSupportDirectory: store.baseDirectory)
             authStatus = .needsBinding
             showNotice("已向录音豆发送解绑指令（离线录音不会被清除）。")
         } catch {
@@ -382,7 +402,7 @@ final class BeanWorkspace {
 
     private func saveAndApplyAuthCredentials(_ creds: DeviceAuthCredentials) async {
         let sn = deviceInfo.serialNumber.isEmpty ? store.lastConnectedSerialNumber : deviceInfo.serialNumber
-        KeychainStore.saveDeviceAuth(creds, serialNumber: sn)
+        KeychainStore.saveDeviceAuth(creds, serialNumber: sn, appSupportDirectory: store.baseDirectory)
         if let sn, !sn.isEmpty {
             await syncEngine.syncDeviceVaultNow(
                 serialNumber: sn,
@@ -445,7 +465,11 @@ final class BeanWorkspace {
             isRecordingOnBean = parsed.recording
             if !parsed.serialNumber.isEmpty {
                 store.lastConnectedSerialNumber = parsed.serialNumber
-                let existingAuth = KeychainStore.loadDeviceAuth(serialNumber: parsed.serialNumber)
+                let existingAuth = KeychainStore.loadDeviceAuth(serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
+                // Promote any pre-connect `"default"` key under the newly discovered serialNumber as well.
+                if let existingAuth {
+                    KeychainStore.saveDeviceAuth(existingAuth, serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
+                }
                 Task { @MainActor in
                     await self.syncEngine.syncDeviceVaultNow(
                         serialNumber: parsed.serialNumber,
@@ -808,7 +832,7 @@ final class BeanWorkspace {
         activeLiveTranslationTarget = targetLang
         liveSpeech = LiveSpeechSnapshot(isActive: true)
         let provider = SttProviderKind(rawValue: store.preferences.sttProvider) ?? .apple
-        let keys = KeychainStore.loadProviderKeys()
+        let keys = KeychainStore.loadProviderKeys(appSupportDirectory: store.baseDirectory)
 
         if (provider == .soniox || twoWayConversation), !keys.sonioxApiKey.isEmpty {
             let mode: SonioxTranslationMode = twoWayConversation
@@ -1026,7 +1050,7 @@ final class BeanWorkspace {
 
             let provider = overrideProvider ?? (SttProviderKind(rawValue: store.preferences.sttProvider) ?? .apple)
             let sourceLang = existing.sourceLanguage ?? store.preferences.sourceLanguage
-            let keys = KeychainStore.loadProviderKeys()
+            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: store.baseDirectory)
             let outcome: CompletedSpeechResult
 
             switch provider {
@@ -1166,6 +1190,18 @@ final class BeanWorkspace {
                 Task { @MainActor in await self.stopBeanRecording() }
             } else {
                 Task { @MainActor in await self.startBeanRecording() }
+            }
+        } else if host == "tab" {
+            let slug = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            if let target = ActiveWorkspaceTab(rawValue: slug) {
+                selectedRecordingId = nil
+                selectedTab = target
+            }
+        } else if host == "recording" {
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            if store.recording(byId: id) != nil {
+                selectedTab = .library
+                selectedRecordingId = id
             }
         }
     }

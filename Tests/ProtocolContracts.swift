@@ -21,6 +21,7 @@ enum ProtocolContractChecks {
         try checkSoftApWebSocketAndBesOta()
         try checkStorageMergeAndCloudContracts()
         try checkIntelligenceEngineContracts()
+        try checkKeychainIsolatedVaultAndFallback()
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -558,6 +559,32 @@ enum ProtocolContractChecks {
             fallbackTitle: "默认标题"
         )
         try expect(!fallback.digest.summary.isEmpty && !fallback.digest.todos.isEmpty, "Extractive minutes picks action item")
+    }
+
+    static func checkKeychainIsolatedVaultAndFallback() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-vault-contract-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Pre-connect btsnoop / manual key saved with nil/empty serialNumber must resolve after 01/01 SN discovery.
+        let sampleKeyHex = String(repeating: "ab", count: 32)
+        let preConnectAuth = DeviceAuthCredentials(accountId: "acc_preconnect_01", bindingKeyHex: sampleKeyHex, email: "bean@example.com")
+        KeychainStore.saveDeviceAuth(preConnectAuth, serialNumber: nil, appSupportDirectory: tempDir)
+
+        let resolvedForRealSn = KeychainStore.loadDeviceAuth(serialNumber: "3200007f1d05d78f", appSupportDirectory: tempDir)
+        try expect(resolvedForRealSn == preConnectAuth, "Pre-connect default 0B/8B key resolves when real device SN is queried")
+
+        // Cloud session & provider keys roundtrip inside isolated directory without touching real user vault
+        let session = CloudSessionCredentials(endpoint: "https://example.up.railway.app/", sessionId: "s1", token: "tok_123", deviceName: "TestMac")
+        try expect(KeychainStore.saveCloudSession(session, appSupportDirectory: tempDir), "Isolated cloud session save succeeds")
+        try expect(KeychainStore.loadCloudSession(appSupportDirectory: tempDir)?.normalizedEndpoint == "https://example.up.railway.app", "Isolated cloud session loads back")
+
+        let vaultFile = tempDir.appendingPathComponent(".vault.json")
+        let attrs = try FileManager.default.attributesOfItem(atPath: vaultFile.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        try expect((perms & 0o777) == 0o600, "Local vault file enforces strict 0600 owner-only permissions")
+
+        KeychainStore.clearCloudSession(appSupportDirectory: tempDir)
+        try expect(KeychainStore.loadCloudSession(appSupportDirectory: tempDir) == nil, "Cleared cloud session returns nil")
     }
 }
 

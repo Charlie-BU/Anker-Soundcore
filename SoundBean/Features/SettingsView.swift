@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var generatedInvite: PairingInvite?
     @State private var activeSessions: [ActiveClientSession] = []
     @State private var isLoadingInvite = false
+    @State private var confirmingSignOut = false
 
     // Feishu Integration State
     @State private var feishuAppId = ""
@@ -26,21 +27,41 @@ struct SettingsView: View {
 
     @Environment(\.openURL) private var openURL
 
+    private var sttOptions: [BeanSelectMenu<String>.Option] {
+        SttProviderKind.allCases.map { .init(value: $0.rawValue, title: $0.title) }
+    }
+
+    private var languageOptions: [BeanSelectMenu<String>.Option] {
+        LanguageOption.commonPresets.map { .init(value: $0.code, title: $0.name) }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                #if os(iOS)
+                Text("连接与设置")
+                    .font(Typo.pageTitle)
+                    .foregroundStyle(Palette.ink)
+                    .padding(.top, 4)
+                #endif
+
                 railwayCloudCard
                 feishuMinutesCard
                 aiProvidersCard
                 automationPreferencesCard
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 32)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 36)
+            .frame(maxWidth: 780, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
         .background(Palette.app.ignoresSafeArea())
         .task {
-            let keys = KeychainStore.loadProviderKeys()
+            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: workspace.store.baseDirectory)
             sonioxKey = keys.sonioxApiKey
             mossKey = keys.mossApiKey
             if let existingEndpoint = workspace.syncEngine.session?.normalizedEndpoint {
@@ -70,154 +91,181 @@ struct SettingsView: View {
 
     private var railwayCloudCard: some View {
         let sync = workspace.syncEngine
-        return VStack(alignment: .leading, spacing: 12) {
-            SectionHeaderLabel("Railway 云端存储与 iPhone / Mac 配对", systemImage: "icloud.fill")
+        let statusTone: Color = sync.isPaired
+            ? (sync.reachability == .offline ? Palette.warning : Palette.success)
+            : Palette.inkTertiary
+        let statusText: String = sync.isPaired
+            ? (sync.reachability == .offline ? "离线缓存中" : "已连接")
+            : "未配对"
 
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(sync.isPaired ? (sync.reachability == .offline ? Palette.warning : Palette.success) : Palette.inkTertiary)
-                    .frame(width: 8, height: 8)
-                Text(sync.isPaired
-                    ? "已连接 \(sync.session?.normalizedEndpoint ?? "")"
-                    : "未配对云端工作区")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Spacer()
-                if sync.isPaired {
-                    Button(sync.isSyncing ? "同步中…" : "立即同步") {
+        return SettingsGroupCard(
+            "云端与多端配对",
+            subtitle: "iPhone 与 Mac 共享录音音频、逐字稿、飞书妙记与录音豆 0B/8B 绑定密钥",
+            systemImage: "icloud"
+        ) {
+            StatusBadge(text: statusText, tone: statusTone, dot: true)
+        } content: {
+            if sync.isPaired, let session = sync.session {
+                SettingRow(
+                    title: "云端服务地址",
+                    subtitle: session.normalizedEndpoint
+                ) {
+                    BeanButton(
+                        title: sync.isSyncing ? "同步中…" : "立即同步",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        variant: .secondary,
+                        size: .compact,
+                        busy: sync.isSyncing
+                    ) {
                         Task { @MainActor in await sync.syncNow() }
                     }
-                    .font(.caption.weight(.semibold))
                     .disabled(sync.isSyncing)
                 }
-            }
 
-            if sync.isPaired, let session = sync.session {
-                HStack(spacing: 8) {
-                    Button {
+                FlowRow(spacing: 8, lineSpacing: 8) {
+                    BeanButton(
+                        title: isLoadingInvite ? "生成中…" : "生成新设备扫码配对码",
+                        systemImage: "qrcode",
+                        variant: .primary,
+                        size: .compact,
+                        busy: isLoadingInvite
+                    ) {
                         generatePairingQR(session: session)
-                    } label: {
-                        Label(isLoadingInvite ? "生成中…" : "生成新设备扫码配对码", systemImage: "qrcode")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .frame(height: 34)
                     }
-                    .plate(17, interactive: true)
                     .disabled(isLoadingInvite)
 
-                    Button("刷新在线设备") {
+                    BeanButton(title: "刷新设备列表", systemImage: "arrow.clockwise", variant: .secondary, size: .compact) {
                         Task { @MainActor in
                             activeSessions = (try? await CloudPairing.listSessions(session: session)) ?? []
                         }
                     }
-                    .font(.caption)
-                    .foregroundStyle(Palette.inkSecondary)
 
-                    Spacer()
-
-                    Button("退出本机配对", role: .destructive) {
-                        generatedInvite = nil
-                        activeSessions = []
-                        sync.signOut()
-                        workspace.showNotice("已退出本机云端配对（本地录音已保留）")
+                    BeanButton(title: "退出本机配对", variant: .danger, size: .compact) {
+                        confirmingSignOut = true
                     }
-                    .font(.caption)
-                    .foregroundStyle(Palette.danger)
+                }
+                .confirmAction(
+                    "退出本机云端配对？",
+                    isPresented: $confirmingSignOut,
+                    message: "本机已下载的录音文件仍会保留在本地，可随时重新扫码连接。",
+                    confirm: "退出配对",
+                    destructive: true
+                ) {
+                    generatedInvite = nil
+                    activeSessions = []
+                    sync.signOut()
+                    workspace.showNotice("已退出本机云端配对")
                 }
 
                 if let invite = generatedInvite {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         if let cgImage = CloudPairing.generateQRCodeImage(from: invite.pairUrl, scale: 7) {
                             Image(decorative: cgImage, scale: 1.0)
                                 .interpolation(.none)
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 168, height: 168)
-                                .padding(10)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .frame(width: 172, height: 172)
+                                .padding(12)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Palette.hairline, lineWidth: 1)
+                                )
                         }
                         Text("邀请码：\(invite.code)（10 分钟内单次有效）")
-                            .font(.footnote.weight(.semibold).monospaced())
-                        HStack(spacing: 12) {
-                            Button("复制邀请码") {
+                            .font(Typo.controlStrong.monospaced())
+                        HStack(spacing: 10) {
+                            BeanButton(title: "复制邀请码", systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
                                 copyToPasteboard(invite.code)
-                                workspace.showNotice("已复制配对邀请码 \(invite.code)")
+                                workspace.showNotice("已复制邀请码 \(invite.code)")
                             }
-                            Button("复制配对链接") {
+                            BeanButton(title: "复制配对链接", systemImage: "link", variant: .secondary, size: .compact) {
                                 copyToPasteboard(invite.pairUrl)
                                 workspace.showNotice("已复制 soundbean:// 配对链接")
                             }
                         }
-                        .font(.caption.weight(.medium))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(14)
-                    .background(Palette.inset, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(16)
+                    .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
                 if !activeSessions.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已授权客户端 (\(activeSessions.count))")
-                            .font(.caption.weight(.semibold))
+                    Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("已授权设备 (\(activeSessions.count))")
+                            .font(Typo.sublabelStrong)
                             .foregroundStyle(Palette.inkSecondary)
+
                         ForEach(activeSessions) { client in
-                            HStack {
+                            HStack(spacing: 10) {
                                 Image(systemName: client.platform == "macos" ? "laptopcomputer" : "iphone")
-                                    .font(.caption)
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(Palette.inkSecondary)
+                                    .frame(width: 20)
                                 Text(client.deviceName)
-                                    .font(.caption.weight(client.isCurrent ? .semibold : .regular))
+                                    .font(client.isCurrent ? Typo.controlStrong : Typo.rowTitle)
+                                    .lineLimit(1)
                                 if client.isCurrent {
-                                    Text("本机")
-                                        .font(.caption2)
-                                        .foregroundStyle(Palette.accentText)
+                                    StatusBadge(text: "本机", tone: Palette.accentText)
                                 }
                                 Spacer()
                                 if !client.isCurrent {
-                                    Button("移除") {
+                                    BeanButton(title: "移除", variant: .danger, size: .compact) {
                                         Task { @MainActor in
                                             try? await CloudPairing.revokeSession(id: client.id, session: session)
                                             activeSessions = (try? await CloudPairing.listSessions(session: session)) ?? []
                                         }
                                     }
-                                    .font(.caption2)
-                                    .foregroundStyle(Palette.danger)
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
                     }
-                    .padding(.top, 4)
                 }
             } else {
-                TextField("Railway 服务地址", text: $endpointInput)
-                    .textFieldStyle(.plain)
-                    .font(.caption.monospaced())
-                    .fieldSurface()
-                TextField("输入 8 位配对邀请码或粘贴 soundbean://pair 链接", text: $pairCodeOrURLInput)
-                    .textFieldStyle(.plain)
-                    .font(.caption.monospaced())
-                    .fieldSurface()
-                Button("连接 Railway 云端") {
-                    Task { @MainActor in
-                        do {
-                            if let parsed = CloudPairing.parsePairInput(pairCodeOrURLInput, fallbackEndpoint: endpointInput) {
-                                let creds = try await CloudPairing.pair(endpoint: parsed.endpoint, inviteCode: parsed.inviteCode)
-                                sync.adoptSession(creds)
-                                workspace.showNotice("已成功配对 Railway 云端！")
-                            } else {
-                                let creds = try await CloudPairing.pair(endpoint: endpointInput, bootstrap: true)
-                                sync.adoptSession(creds)
-                                workspace.showNotice("已初始化云端主会话！")
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Railway 服务地址")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        TextField("https://...", text: $endpointInput)
+                            .textFieldStyle(.plain)
+                            .font(Typo.monoCode)
+                            .fieldSurface()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("配对邀请码或 soundbean://pair 链接")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        TextField("输入 8 位邀请码（首次留空可初始化）", text: $pairCodeOrURLInput)
+                            .textFieldStyle(.plain)
+                            .font(Typo.control)
+                            .fieldSurface()
+                    }
+
+                    BeanButton(title: "连接 Railway 云端工作区", systemImage: "link", variant: .primary) {
+                        Task { @MainActor in
+                            do {
+                                if let parsed = CloudPairing.parsePairInput(pairCodeOrURLInput, fallbackEndpoint: endpointInput) {
+                                    let creds = try await CloudPairing.pair(endpoint: parsed.endpoint, inviteCode: parsed.inviteCode)
+                                    sync.adoptSession(creds)
+                                    workspace.showNotice("已成功配对 Railway 云端")
+                                } else {
+                                    let creds = try await CloudPairing.pair(endpoint: endpointInput, bootstrap: true)
+                                    sync.adoptSession(creds)
+                                    workspace.showNotice("已初始化云端主会话")
+                                }
+                            } catch {
+                                workspace.showError(error.localizedDescription)
                             }
-                        } catch {
-                            workspace.showError(error.localizedDescription)
                         }
                     }
                 }
-                .buttonStyle(InkButton())
             }
         }
-        .padding(16)
-        .cardSurface()
     }
 
     private func generatePairingQR(session: CloudSessionCredentials) {
@@ -236,117 +284,134 @@ struct SettingsView: View {
 
     private var feishuMinutesCard: some View {
         let fStatus = workspace.syncEngine.feishuStatus
-        return VStack(alignment: .leading, spacing: 12) {
-            SectionHeaderLabel("飞书妙记双向互通（独立于硬件绑定）", systemImage: "sparkles.rectangle.stack.fill")
-
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(fStatus.connected
-                        ? "已连接飞书账号\(fStatus.userName.map { "：\($0)" } ?? "")"
-                        : "支持拉取飞书妙记逐字稿/纪要，以及将录音豆音频一键推上妙记")
-                        .font(.subheadline.weight(.medium))
-                    if let appId = fStatus.appId, !appId.isEmpty {
-                        Text("App ID: \(appId)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(Palette.inkTertiary)
-                    }
-                }
-                Spacer()
-            }
-
-            HStack(spacing: 8) {
-                Button {
+        return SettingsGroupCard(
+            "飞书妙记互通",
+            subtitle: "独立于录音豆蓝牙绑定，支持拉取飞书妙记列表/逐字稿/纪要，以及把录音豆音频一键推上妙记",
+            systemImage: "sparkles.rectangle.stack"
+        ) {
+            StatusBadge(
+                text: fStatus.connected ? (fStatus.userName.map { "已连接 · \($0)" } ?? "已连接") : "按需同步",
+                tone: fStatus.connected ? Palette.success : Palette.feishu,
+                dot: true
+            )
+        } content: {
+            FlowRow(spacing: 8, lineSpacing: 8) {
+                BeanButton(
+                    title: workspace.isSyncingFeishu ? "同步中…" : "同步飞书妙记",
+                    systemImage: "arrow.triangle.2.circlepath",
+                    variant: .primary,
+                    size: .compact,
+                    busy: workspace.isSyncingFeishu
+                ) {
                     Task { @MainActor in await workspace.syncFeishuMinutes(urlOrToken: feishuMinuteUrlInput) }
-                } label: {
-                    Label(workspace.isSyncingFeishu ? "同步中…" : "同步飞书妙记", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
                 }
-                .plate(17, interactive: true)
                 .disabled(workspace.isSyncingFeishu)
 
                 #if os(macOS)
                 if FeishuMinutesClient.detectLocalLarkCliPath() != nil {
-                    Button {
+                    BeanButton(
+                        title: "本机 lark-cli 同步上云",
+                        systemImage: "terminal",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
                         Task { @MainActor in
                             await workspace.syncFeishuMinutes(urlOrToken: feishuMinuteUrlInput, preferLocalCli: true)
                         }
-                    } label: {
-                        Label("从本机 lark-cli 同步上云", systemImage: "terminal")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .frame(height: 34)
                     }
-                    .plate(17, interactive: true)
                     .disabled(workspace.isSyncingFeishu)
                 }
                 #endif
 
-                Button("网页 OAuth 授权") {
+                BeanButton(title: "网页 OAuth 授权", systemImage: "globe", variant: .secondary, size: .compact) {
                     Task { @MainActor in
                         do {
                             let authURL = try await workspace.feishuClient.startOAuth()
                             openURL(authURL)
                         } catch {
                             showingFeishuConfig = true
-                            workspace.showError("请先填写飞书应用 App Secret 或直接粘贴 User Access Token")
+                            workspace.showError("请先配置飞书 App ID / Secret，或在 Mac 上使用 lark-cli 同步")
                         }
                     }
                 }
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .plate(17, interactive: true)
 
-                Button(showingFeishuConfig ? "收起配置" : "凭证配置") {
+                BeanButton(
+                    title: showingFeishuConfig ? "收起凭证配置" : "凭证配置",
+                    systemImage: "key",
+                    variant: .subtle,
+                    size: .compact
+                ) {
                     showingFeishuConfig.toggle()
                 }
-                .font(.caption)
-                .foregroundStyle(Palette.inkSecondary)
 
                 if fStatus.connected {
-                    Button("断开飞书", role: .destructive) {
+                    BeanButton(title: "断开飞书", variant: .danger, size: .compact) {
                         Task { @MainActor in
                             try? await workspace.feishuClient.disconnect()
                             workspace.showNotice("已断开云端飞书妙记连接")
                         }
                     }
-                    .font(.caption)
-                    .foregroundStyle(Palette.danger)
                 }
             }
 
-            HStack(spacing: 8) {
-                TextField("粘贴指定飞书妙记链接或 minute_token（留空则拉取最近列表）", text: $feishuMinuteUrlInput)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
-                    .fieldSurface()
-                if !feishuMinuteUrlInput.isEmpty {
-                    Button("申请权限") {
-                        if let tk = FeishuMinutesClient.extractMinuteToken(feishuMinuteUrlInput) {
-                            Task { @MainActor in
-                                try? await workspace.feishuClient.applyPermission(minuteToken: tk)
-                                workspace.showNotice("已向妙记所有者发送查看权限申请")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("指定妙记链接或 minute_token（留空则拉取最近全部妙记）")
+                        .font(Typo.sublabelStrong)
+                        .foregroundStyle(Palette.inkSecondary)
+                    Spacer()
+                    if let appId = fStatus.appId, !appId.isEmpty {
+                        Text("App: \(appId)")
+                            .font(Typo.badge.monospaced())
+                            .foregroundStyle(Palette.inkTertiary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("https://feishu.cn/minutes/obcn...", text: $feishuMinuteUrlInput)
+                        .textFieldStyle(.plain)
+                        .font(Typo.control)
+                        .fieldSurface(compact: true)
+
+                    if !feishuMinuteUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        BeanButton(title: "申请查看权限", variant: .secondary, size: .compact) {
+                            if let tk = FeishuMinutesClient.extractMinuteToken(feishuMinuteUrlInput) {
+                                Task { @MainActor in
+                                    try? await workspace.feishuClient.applyPermission(minuteToken: tk)
+                                    workspace.showNotice("已向妙记所有者发送权限申请")
+                                }
                             }
                         }
                     }
-                    .font(.caption)
                 }
             }
 
             if showingFeishuConfig {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("飞书 App ID (如 cli_xxxxxxxxxxxxxxxx)", text: $feishuAppId)
-                        .textFieldStyle(.plain)
-                        .font(.caption.monospaced())
-                        .fieldSurface()
-                    SecureField("飞书 App Secret（用于 Railway 自动刷新 OAuth 令牌）", text: $feishuAppSecret)
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                        .fieldSurface()
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 11) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("飞书 App ID")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        TextField("cli_xxxxxxxxxxxxxxxx", text: $feishuAppId)
+                            .textFieldStyle(.plain)
+                            .font(Typo.monoCode)
+                            .fieldSurface(compact: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("飞书 App Secret（用于云端 OAuth 自动续期）")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        SecureField("输入 App Secret", text: $feishuAppSecret)
+                            .textFieldStyle(.plain)
+                            .font(Typo.control)
+                            .fieldSurface(compact: true)
+                    }
+
                     if !feishuAppId.isEmpty && !feishuAppSecret.isEmpty {
-                        Button("保存 App ID / Secret 并开启网页 OAuth") {
+                        BeanButton(title: "保存并打开飞书网页 OAuth", systemImage: "arrow.up.right.square", variant: .primary, size: .compact) {
                             Task { @MainActor in
                                 do {
                                     try await workspace.feishuClient.configureApp(appId: feishuAppId, appSecret: feishuAppSecret)
@@ -357,68 +422,94 @@ struct SettingsView: View {
                                 }
                             }
                         }
-                        .font(.caption.weight(.semibold))
                     }
 
-                    Divider()
-                    SecureField("或直接粘贴飞书 user_access_token (u-...)", text: $feishuAccessTokenInput)
-                        .textFieldStyle(.plain)
-                        .font(.caption.monospaced())
-                        .fieldSurface()
-                    if !feishuAccessTokenInput.isEmpty {
-                        Button("导入飞书 User Token 到云端") {
-                            Task { @MainActor in
-                                do {
-                                    try await workspace.feishuClient.importUserToken(accessToken: feishuAccessTokenInput, appId: feishuAppId)
-                                    feishuAccessTokenInput = ""
-                                    workspace.showNotice("飞书令牌已存入 Railway 云端，双端可立即同步妙记")
-                                } catch {
-                                    workspace.showError(error.localizedDescription)
+                    Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("或直接导入飞书 user_access_token")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        HStack(spacing: 8) {
+                            SecureField("u-...", text: $feishuAccessTokenInput)
+                                .textFieldStyle(.plain)
+                                .font(Typo.monoCode)
+                                .fieldSurface(compact: true)
+                            if !feishuAccessTokenInput.isEmpty {
+                                BeanButton(title: "导入云端", variant: .primary, size: .compact) {
+                                    Task { @MainActor in
+                                        do {
+                                            try await workspace.feishuClient.importUserToken(accessToken: feishuAccessTokenInput, appId: feishuAppId)
+                                            feishuAccessTokenInput = ""
+                                            workspace.showNotice("飞书令牌已存入云端")
+                                        } catch {
+                                            workspace.showError(error.localizedDescription)
+                                        }
+                                    }
                                 }
                             }
                         }
-                        .buttonStyle(InkButton())
                     }
                 }
-                .padding(.top, 4)
             }
         }
-        .padding(16)
-        .cardSurface()
     }
 
     // MARK: - 3. AI Speech & Translation Providers
 
     private var aiProvidersCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeaderLabel("AI 语音转写、说话人分离与离线模型", systemImage: "cpu")
+        let speechReady = appleCaps.speechStatus == .ready
+        let speechNeedsDownload = appleCaps.speechStatus == .needsDownload
 
-            Picker("默认语音引擎", selection: $workspace.store.preferences.sttProvider) {
-                ForEach(SttProviderKind.allCases) { p in
-                    Text(p.title).tag(p.rawValue)
-                }
+        return SettingsGroupCard(
+            "AI 语音与语言",
+            subtitle: "默认采用 Apple 端侧离线识别与翻译，可按需接入 Soniox 实时同传与 MOSS Pro 说话人分离",
+            systemImage: "cpu"
+        ) {
+            StatusBadge(
+                text: speechReady ? "端侧模型就绪" : (speechNeedsDownload ? "可下载离线包" : "云端引擎可用"),
+                tone: speechReady ? Palette.success : Palette.inkSecondary,
+                dot: true
+            )
+        } content: {
+            SettingRow(title: "默认语音转写引擎", subtitle: "录音拉取后与实时流默认调用的识别服务") {
+                BeanSelectMenu(
+                    label: "默认语音转写引擎",
+                    selection: $workspace.store.preferences.sttProvider,
+                    options: sttOptions
+                )
             }
 
-            HStack(spacing: 12) {
-                Picker("录音语言", selection: $workspace.store.preferences.sourceLanguage) {
-                    ForEach(LanguageOption.commonPresets) { lang in
-                        Text(lang.name).tag(lang.code)
-                    }
-                }
-                Picker("翻译目标", selection: $workspace.store.preferences.targetLanguage) {
-                    ForEach(LanguageOption.commonPresets) { lang in
-                        Text(lang.name).tag(lang.code)
-                    }
-                }
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(title: "录音源语言", subtitle: "主要会议与录音发言语种") {
+                BeanSelectMenu(
+                    label: "录音源语言",
+                    selection: $workspace.store.preferences.sourceLanguage,
+                    options: languageOptions
+                )
             }
 
-            HStack {
-                Text("Apple 端侧语音包状态：\(appleCaps.speechStatus == .ready ? "已就绪 (离线可用)" : (appleCaps.speechStatus == .needsDownload ? "需下载语言包" : "系统受限"))")
-                    .font(.caption)
-                    .foregroundStyle(Palette.inkSecondary)
-                Spacer()
-                if appleCaps.speechStatus == .needsDownload {
-                    Button(isDownloadingAssets ? "下载中…" : "下载离线包") {
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(title: "默认翻译语言", subtitle: "逐字稿全文翻译的目标语种") {
+                BeanSelectMenu(
+                    label: "默认翻译语言",
+                    selection: $workspace.store.preferences.targetLanguage,
+                    options: languageOptions
+                )
+            }
+
+            if speechNeedsDownload {
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+                SettingRow(title: "Apple 端侧离线语音包", subtitle: "下载当前源语言的离线识别资产以支持无网转写") {
+                    BeanButton(
+                        title: isDownloadingAssets ? "下载中…" : "下载离线语音包",
+                        systemImage: "arrow.down.circle",
+                        variant: .secondary,
+                        size: .compact,
+                        busy: isDownloadingAssets
+                    ) {
                         isDownloadingAssets = true
                         Task { @MainActor in
                             defer { isDownloadingAssets = false }
@@ -433,67 +524,107 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    .font(.caption.weight(.semibold))
                     .disabled(isDownloadingAssets)
                 }
             }
 
-            SecureField("Soniox API Key（可选，支持 60+ 语种实时双向同传）", text: $sonioxKey)
-                .textFieldStyle(.plain)
-                .font(.caption.monospaced())
-                .fieldSurface()
-                .onChange(of: sonioxKey) { _, next in
-                    KeychainStore.saveProviderKeys(ProviderApiKeys(sonioxApiKey: next, mossApiKey: mossKey))
-                }
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
 
-            HStack(spacing: 8) {
-                SecureField("MOSS Pro API Key（可选，高精度中文多人说话人分离）", text: $mossKey)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Soniox API Key（可选 · 60+ 语种实时双向同传）")
+                    .font(Typo.sublabelStrong)
+                    .foregroundStyle(Palette.inkSecondary)
+                SecureField("输入 Soniox API Key，自动加密存入本机钥匙串", text: $sonioxKey)
                     .textFieldStyle(.plain)
-                    .font(.caption.monospaced())
-                    .fieldSurface()
-                    .onChange(of: mossKey) { _, next in
-                        KeychainStore.saveProviderKeys(ProviderApiKeys(sonioxApiKey: sonioxKey, mossApiKey: next))
+                    .font(Typo.monoCode)
+                    .fieldSurface(compact: true)
+                    .onChange(of: sonioxKey) { _, next in
+                        KeychainStore.saveProviderKeys(
+                            ProviderApiKeys(sonioxApiKey: next, mossApiKey: mossKey),
+                            appSupportDirectory: workspace.store.baseDirectory
+                        )
                     }
-                if !mossKey.isEmpty {
-                    Button("校验") {
-                        Task { @MainActor in
-                            do {
-                                try await MossDiarizeQueue.validateApiKey(mossKey)
-                                mossValidationStatus = "MOSS Pro 验证通过"
-                                workspace.showNotice("MOSS Pro API Key 校验有效")
-                            } catch {
-                                mossValidationStatus = error.localizedDescription
-                                workspace.showError(error.localizedDescription)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("MOSS Pro API Key（可选 · 高精度中文多人说话人分离）")
+                    .font(Typo.sublabelStrong)
+                    .foregroundStyle(Palette.inkSecondary)
+                HStack(spacing: 8) {
+                    SecureField("输入 MOSS Pro API Key，自动加密存入本机钥匙串", text: $mossKey)
+                        .textFieldStyle(.plain)
+                        .font(Typo.monoCode)
+                        .fieldSurface(compact: true)
+                        .onChange(of: mossKey) { _, next in
+                            KeychainStore.saveProviderKeys(
+                                ProviderApiKeys(sonioxApiKey: sonioxKey, mossApiKey: next),
+                                appSupportDirectory: workspace.store.baseDirectory
+                            )
+                        }
+                    if !mossKey.isEmpty {
+                        BeanButton(title: "校验密钥", variant: .secondary, size: .compact) {
+                            Task { @MainActor in
+                                do {
+                                    try await MossDiarizeQueue.validateApiKey(mossKey)
+                                    mossValidationStatus = "MOSS Pro 密钥验证通过"
+                                    workspace.showNotice("MOSS Pro API Key 有效")
+                                } catch {
+                                    mossValidationStatus = error.localizedDescription
+                                    workspace.showError(error.localizedDescription)
+                                }
                             }
                         }
                     }
-                    .font(.caption.weight(.semibold))
+                }
+                if let mossValidationStatus {
+                    Text(mossValidationStatus)
+                        .font(Typo.sublabel)
+                        .foregroundStyle(Palette.inkSecondary)
                 }
             }
-            if let mossValidationStatus {
-                Text(mossValidationStatus)
-                    .font(.caption2)
-                    .foregroundStyle(Palette.inkSecondary)
-            }
         }
-        .padding(16)
-        .cardSurface()
     }
 
-    // MARK: - 4. Automation Toggles
+    // MARK: - 4. Automation Workflow Switches
 
     private var automationPreferencesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeaderLabel("自动化工作流", systemImage: "gearshape.2")
+        SettingsGroupCard(
+            "自动化工作流",
+            subtitle: "连接硬件与导出音频后的自动处理策略",
+            systemImage: "bolt.badge.clock"
+        ) {
+            EmptyView()
+        } content: {
+            SettingRow(
+                title: "连接蓝牙后自动拉取小型新录音",
+                subtitle: "单文件 ≤ 2.5 MB 时在后台静默通过蓝牙导出"
+            ) {
+                Toggle("", isOn: $workspace.store.preferences.autoPullOnConnect)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
 
-            Toggle("蓝牙连接录音豆后自动拉取小型新录音 (≤ 2.5 MB)", isOn: $workspace.store.preferences.autoPullOnConnect)
-                .font(.subheadline)
-            Toggle("录音导出完成后自动离线转写并提炼 AI 纪要", isOn: $workspace.store.preferences.autoTranscribeAfterPull)
-                .font(.subheadline)
-            Toggle("本地变更自动增量同步至 Railway 云端", isOn: $workspace.store.preferences.autoCloudSync)
-                .font(.subheadline)
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(
+                title: "录音导出后自动转写并提炼 AI 纪要",
+                subtitle: "完成后自动生成摘要、待办事项与智能标题"
+            ) {
+                Toggle("", isOn: $workspace.store.preferences.autoTranscribeAfterPull)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(
+                title: "本地变更自动增量同步至 Railway 云端",
+                subtitle: "在 iPhone 与 Mac 之间实时保持录音库与星标一致"
+            ) {
+                Toggle("", isOn: $workspace.store.preferences.autoCloudSync)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
         }
-        .padding(16)
-        .cardSurface()
     }
 }

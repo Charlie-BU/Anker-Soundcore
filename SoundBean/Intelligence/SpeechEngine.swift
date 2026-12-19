@@ -22,11 +22,11 @@ struct LanguageOption: Sendable, Equatable, Identifiable {
     var id: String { code }
 
     static let commonPresets: [LanguageOption] = [
-        LanguageOption(code: "zh-CN", name: "中文（普通话）"),
+        LanguageOption(code: "zh-CN", name: "中文 · 普通话"),
         LanguageOption(code: "en-US", name: "English (US)"),
         LanguageOption(code: "ja-JP", name: "日本語"),
         LanguageOption(code: "ko-KR", name: "한국어"),
-        LanguageOption(code: "yue-CN", name: "中文（粤语）"),
+        LanguageOption(code: "yue-CN", name: "中文 · 粤语"),
         LanguageOption(code: "fr-FR", name: "Français"),
         LanguageOption(code: "de-DE", name: "Deutsch"),
         LanguageOption(code: "es-ES", name: "Español"),

@@ -13,7 +13,7 @@ struct SoundBeanApp: App {
             if let workspace {
                 WorkspaceShell(workspace: workspace)
                     #if os(macOS)
-                    .frame(minWidth: 920, idealWidth: 1120, minHeight: 620, idealHeight: 740)
+                    .frame(minWidth: 980, idealWidth: 1200, minHeight: 640, idealHeight: 780)
                     #endif
                     .onOpenURL { url in
                         workspace.handleIncomingURL(url)
@@ -23,7 +23,7 @@ struct SoundBeanApp: App {
             }
         }
         #if os(macOS)
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1200, height: 780)
         #endif
 
         #if os(macOS)
@@ -37,10 +37,11 @@ struct SoundBeanApp: App {
 
                     Divider()
 
-                    Button(workspace.isRecordingOnBean ? "停止录音豆录音" : "开始录音豆录音") {
+                    let capturing = workspace.isCapturingAudio
+                    Button(capturing ? "停止当前录音/同传" : "开始录音豆录音") {
                         Task { @MainActor in
-                            if workspace.isRecordingOnBean {
-                                await workspace.stopBeanRecording()
+                            if capturing {
+                                await workspace.stopActiveCapture()
                             } else if workspace.ble.isConnected {
                                 await workspace.startBeanRecording()
                             } else {
@@ -78,11 +79,11 @@ struct SoundBeanApp: App {
                 }
             }
         } label: {
+            let capturing = workspace?.isCapturingAudio == true
             HStack(spacing: 4) {
-                Image(systemName: workspace?.isRecordingOnBean == true ? "record.circle.fill" : "waveform")
-                if workspace?.isRecordingOnBean == true, let started = workspace?.recordingStartedAt {
-                    let sec = max(0, Int(Date.now.timeIntervalSince(started)))
-                    Text(String(format: "%02d:%02d", sec / 60, sec % 60))
+                Image(systemName: capturing ? "record.circle.fill" : "waveform")
+                if capturing, let started = workspace?.recordingStartedAt {
+                    Text(started, style: .timer)
                         .monospacedDigit()
                 } else if workspace?.ble.isConnected == true, let pct = workspace?.deviceInfo.displayBatteryPercent {
                     Text("\(pct)%")

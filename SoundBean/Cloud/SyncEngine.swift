@@ -123,7 +123,7 @@ final class SyncEngine {
 
     func adoptSession(_ creds: CloudSessionCredentials) {
         let endpointChanged = session?.normalizedEndpoint != creds.normalizedEndpoint
-        KeychainStore.saveCloudSession(creds)
+        KeychainStore.saveCloudSession(creds, appSupportDirectory: store.baseDirectory)
         if endpointChanged {
             store.lastSyncRevision = 0
         }
@@ -138,7 +138,7 @@ final class SyncEngine {
     }
 
     func signOut() {
-        KeychainStore.clearCloudSession()
+        KeychainStore.clearCloudSession(appSupportDirectory: store.baseDirectory)
         store.lastSyncRevision = 0
         session = nil
         reachability = .unpaired
@@ -259,7 +259,7 @@ final class SyncEngine {
 
     private func pushDeviceBindingVault(session: CloudSessionCredentials) async throws {
         for dev in store.devices where !dev.serialNumber.isEmpty {
-            let auth = KeychainStore.loadDeviceAuth(serialNumber: dev.serialNumber)
+            let auth = KeychainStore.loadDeviceAuth(serialNumber: dev.serialNumber, appSupportDirectory: store.baseDirectory)
             try await pushSingleDevice(
                 serialNumber: dev.serialNumber,
                 bleMac: dev.bleMac,
@@ -433,7 +433,7 @@ final class SyncEngine {
                 if let acc = dev.accountId, let keyHex = dev.bindingKeyHex {
                     let creds = DeviceAuthCredentials(accountId: acc, bindingKeyHex: keyHex, email: nil)
                     if creds.isValid {
-                        KeychainStore.saveDeviceAuth(creds, serialNumber: dev.serialNumber)
+                        KeychainStore.saveDeviceAuth(creds, serialNumber: dev.serialNumber, appSupportDirectory: store.baseDirectory)
                         importedKey = true
                     }
                 }
@@ -445,7 +445,7 @@ final class SyncEngine {
                         name: dev.name,
                         firmware: dev.firmware,
                         accountId: dev.accountId,
-                        hasBindingKey: importedKey || (KeychainStore.loadDeviceAuth(serialNumber: dev.serialNumber)?.isValid == true),
+                        hasBindingKey: importedKey || (KeychainStore.loadDeviceAuth(serialNumber: dev.serialNumber, appSupportDirectory: store.baseDirectory)?.isValid == true),
                         updatedAt: parseDate(dev.updatedAt)
                     )
                 )
