@@ -20,6 +20,8 @@ struct RecordingStudioView: View {
     @State private var titleDraft = ""
     @State private var waveformBars: [Float] = []
     @State private var showingSpeakerSheet = false
+    @State private var confirmingDeleteCloud = false
+    @State private var confirmingDeleteFull = false
     @State private var userScrolledUp = false
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -280,6 +282,7 @@ struct RecordingStudioView: View {
                     .disabled(isPushing)
                 }
 
+                let canDeleteFromBean = workspace.isRecordingDeletableFromBean(rec)
                 Menu {
                     Button("复制 Markdown 完整纪要", systemImage: "doc.richtext") {
                         copyToPasteboard(RecordingStore.exportMarkdown(for: rec))
@@ -294,12 +297,44 @@ struct RecordingStudioView: View {
                             Label("分享音频文件", systemImage: "square.and.arrow.up")
                         }
                     }
+                    Divider()
+                    Button("删除云端记录", systemImage: "trash", role: .destructive) {
+                        confirmingDeleteCloud = true
+                    }
+                    if rec.deviceFileId != nil {
+                        Button(
+                            canDeleteFromBean ? "彻底删除（云端 + 录音豆）" : "彻底删除（需连接录音豆）",
+                            systemImage: "trash.slash",
+                            role: .destructive
+                        ) {
+                            confirmingDeleteFull = true
+                        }
+                        .disabled(!canDeleteFromBean)
+                    }
                 } label: {
-                    menuChipLabel(title: "导出", symbol: "square.and.arrow.up", busy: false)
+                    menuChipLabel(title: "更多", symbol: "ellipsis.circle", busy: false)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
+                .confirmAction(
+                    "删除云端记录「\(rec.title)」？",
+                    isPresented: $confirmingDeleteCloud,
+                    message: "将移除云端录音及多端同步记录，录音豆机身原文件不受影响。",
+                    confirm: "删除云端记录",
+                    destructive: true
+                ) {
+                    Task { @MainActor in await workspace.deleteRecording(id: rec.id, alsoDeleteFromBean: false) }
+                }
+                .confirmAction(
+                    "彻底删除「\(rec.title)」？",
+                    isPresented: $confirmingDeleteFull,
+                    message: "将同时删除云端记录与录音豆机身存储的原始录音文件，操作不可恢复。",
+                    confirm: "彻底删除",
+                    destructive: true
+                ) {
+                    Task { @MainActor in await workspace.deleteRecording(id: rec.id, alsoDeleteFromBean: true) }
+                }
             }
 
             BeanSegmentedTabs(
@@ -434,15 +469,34 @@ struct RecordingStudioView: View {
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .cardSurface(radius: 14)
+        } else if workspace.syncEngine.isAwaitingFeishuArtifacts(rec) {
+            VStack(spacing: 12) {
+                BlankSlate(
+                    symbol: "sparkles.rectangle.stack",
+                    title: "飞书妙记正在生成逐字稿与纪要",
+                    hint: "服务端正在后台轮询飞书妙记结果，完成后将自动同步高精度说话人逐字稿与 AI 纪要。"
+                )
+                BeanButton(title: "立即刷新结果", systemImage: "arrow.triangle.2.circlepath", variant: .secondary) {
+                    Task { @MainActor in await workspace.syncEngine.syncNow() }
+                }
+            }
+            .padding(.vertical, 24)
         } else {
             VStack(spacing: 12) {
                 BlankSlate(
                     symbol: "waveform.badge.mic",
                     title: "尚无逐字稿",
-                    hint: "使用设备端离线语音识别或切换 Soniox / MOSS Pro 多人说话人分离。"
+                    hint: "可一键推送至飞书妙记获取高精度说话人识别与 AI 纪要，或使用本地/云端转写。"
                 )
-                BeanButton(title: "开始离线转写", systemImage: "waveform.badge.mic", variant: .primary) {
-                    Task { @MainActor in await workspace.transcribeRecording(rec.id, overrideProvider: .apple) }
+                FlowRow(spacing: 10, lineSpacing: 10) {
+                    if rec.source == .d3200 {
+                        BeanButton(title: "推至飞书妙记生成", systemImage: "paperplane", variant: .primary) {
+                            Task { @MainActor in await workspace.pushRecordingToFeishu(rec.id) }
+                        }
+                    }
+                    BeanButton(title: "端侧快速转写", systemImage: "waveform.badge.mic", variant: .secondary) {
+                        Task { @MainActor in await workspace.transcribeRecording(rec.id, overrideProvider: .apple) }
+                    }
                 }
             }
             .padding(.vertical, 24)

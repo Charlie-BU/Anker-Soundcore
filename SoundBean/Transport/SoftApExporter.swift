@@ -491,6 +491,9 @@ final class SoftApExporter {
         var currentRequestedId: UInt32 = 0
         var currentExpectedBytes = 0
         var currentReceivedBytes = 0
+        var currentExpectedNextFrame = 0
+        var currentResumeSynced = true
+        var currentResumeGapDetected = false
         var currentDecryptOn = false
         var currentHighlights: [Int] = []
         var headArrived = false
@@ -507,7 +510,7 @@ final class SoftApExporter {
             let packets = ProtocolFrame.processBuffer(&protocolBuffer)
             for pkt in packets {
                 guard pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt else { continue }
-                guard mismatchedId == nil && !missingDecryptKey && !rejectedByFirmware else { continue }
+                guard mismatchedId == nil && !missingDecryptKey && !rejectedByFirmware && !currentResumeGapDetected else { continue }
                 if pkt.isRejected {
                     lastActivity = .now
                     rejectedByFirmware = true
@@ -529,7 +532,7 @@ final class SoftApExporter {
                     }
                     fileDone = false
                     if headSize > 0 {
-                        currentExpectedBytes = OfflineFileEntry.payloadBytesForHeadSize(Int(headSize))
+                        currentExpectedBytes = max(OfflineFileEntry.payloadBytesForHeadSize(Int(headSize)), currentReceivedBytes)
                         progress.bytesExpected = currentExpectedBytes
                     }
                     if let secret = AudioFileSecretKey.parseFrame(pkt.raw) {
@@ -544,32 +547,45 @@ final class SoftApExporter {
                         }
                     }
                     headArrived = true
+                } else if !headArrived {
+                    // Drop any stale trailing slices/done packets from a prior file until the new `1A/07` head arrives.
+                    continue
                 } else if pkt.cmdId == RxCmd.fileSliceId || pkt.cmdId == RxCmd.fileSliceMarkId {
                     lastActivity = .now
-                    let firstFrame = currentReceivedBytes / OfflineFileEntry.payloadBytesPerFrame
                     let slices = TransportSliceParser.parseSlices(
                         rawPacket: pkt.raw,
                         fileId: currentFileIdStr,
                         decryptEnabled: currentDecryptOn,
                         crypto: crypto,
-                        firstFrameIndex: firstFrame
+                        firstFrameIndex: currentExpectedNextFrame
                     )
                     guard !slices.isEmpty else { continue }
-                    var chunkBatch = Data(capacity: slices.count * 160)
-                    for s in slices {
+                    let filtered = AudioPartialResume.filterResumableSlices(
+                        slices,
+                        expectedNextFrame: &currentExpectedNextFrame,
+                        resumeSynced: &currentResumeSynced
+                    )
+                    if filtered.gapDetected {
+                        currentResumeGapDetected = true
+                        return
+                    }
+                    guard !filtered.accepted.isEmpty else { continue }
+                    var chunkBatch = Data(capacity: filtered.accepted.count * 160)
+                    for s in filtered.accepted {
                         chunkBatch.append(s.opusFrame)
-                        if let h = s.highlightMs, !currentHighlights.contains(h) {
-                            currentHighlights.append(h)
+                        if s.flags == 0x01 {
+                            let pinMs = Int(s.sequence) * OfflineFileEntry.frameDurationMs
+                            if !currentHighlights.contains(pinMs) {
+                                currentHighlights.append(pinMs)
+                            }
                         }
                     }
                     try? currentSink?.write(contentsOf: chunkBatch)
                     currentReceivedBytes += chunkBatch.count
                     progress.bytesReceived = currentReceivedBytes
                 } else if pkt.cmdId == RxCmd.fileDoneId {
-                    if headArrived || currentReceivedBytes > 0 {
-                        lastActivity = .now
-                        fileDone = true
-                    }
+                    lastActivity = .now
+                    fileDone = true
                 }
             }
         }
@@ -605,137 +621,180 @@ final class SoftApExporter {
 
             for (idx, file) in files.enumerated() {
                 if cancelled { break }
+                let partURL = AudioPartialResume.partialURL(in: recordingsDirectory, fileId: file.fileId)
                 let opusURL = recordingsDirectory.appendingPathComponent("\(file.fileId).opus")
-                FileManager.default.createFile(atPath: opusURL.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: opusURL)
+                var allowResumeForFile = true
+                var fileTransferred = false
 
-                currentSink = handle
-                currentFileIdStr = "\(file.fileId)"
-                currentRequestedId = file.fileId
-                currentExpectedBytes = file.payloadBytes
-                currentReceivedBytes = 0
-                currentDecryptOn = crypto.hasFileDecryptor(currentFileIdStr)
-                currentHighlights = []
-                headArrived = false
-                headErrorCode = 0
-                rejectedByFirmware = false
-                missingDecryptKey = false
-                mismatchedId = nil
-                fileDone = false
-                lastActivity = .now
+                while !fileTransferred && !cancelled {
+                    if !allowResumeForFile {
+                        AudioPartialResume.clearPartial(in: recordingsDirectory, fileId: file.fileId)
+                    }
+                    let (handle, existingFrames) = try AudioPartialResume.prepareAppendHandle(at: partURL)
+                    let resumeBytes = existingFrames * AudioPartialResume.bytesPerOpusFrame
 
-                progress.phase = .transferring
-                progress.currentFileId = file.fileId
-                progress.currentFileIndex = idx
-                progress.bytesReceived = 0
-                progress.bytesExpected = currentExpectedBytes
-                progress.message = "正在高速导出 \(file.defaultTitle)（\(idx + 1)/\(files.count)）…"
+                    currentSink = handle
+                    currentFileIdStr = "\(file.fileId)"
+                    currentRequestedId = file.fileId
+                    currentExpectedBytes = max(file.payloadBytes, resumeBytes)
+                    currentReceivedBytes = resumeBytes
+                    currentExpectedNextFrame = existingFrames
+                    currentResumeSynced = (existingFrames == 0)
+                    currentResumeGapDetected = false
+                    currentDecryptOn = crypto.hasFileDecryptor(currentFileIdStr)
+                    currentHighlights = existingFrames > 0
+                        ? AudioPartialResume.loadPartialHighlights(in: recordingsDirectory, fileId: file.fileId)
+                        : []
+                    headArrived = false
+                    headErrorCode = 0
+                    rejectedByFirmware = false
+                    missingDecryptKey = false
+                    mismatchedId = nil
+                    fileDone = false
+                    lastActivity = .now
 
-                let reqHex = DeviceCommands.wsFileRequestHex(fileId: file.fileId, alreadyTransferred: 0)
-                try await sendWebSocketFrame(SoftApWebSocketCodec.encodeClientText(reqHex), over: conn)
+                    progress.phase = .transferring
+                    progress.currentFileId = file.fileId
+                    progress.currentFileIndex = idx
+                    progress.bytesReceived = currentReceivedBytes
+                    progress.bytesExpected = currentExpectedBytes
+                    progress.message = resumeBytes > 0
+                        ? "正在断点续传 \(file.defaultTitle)（\(idx + 1)/\(files.count)）…"
+                        : "正在高速导出 \(file.defaultTitle)（\(idx + 1)/\(files.count)）…"
 
-                let headLimit = ContinuousClock.Instant.now + .seconds(20)
-                while !cancelled && !wsClosedUnexpectedly && !headArrived && currentReceivedBytes == 0 && ContinuousClock.Instant.now < headLimit {
-                    try await Task.sleep(for: .milliseconds(60))
-                }
-                if cancelled {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    break
-                }
-                if rejectedByFirmware {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    throw SoftApError.rejectedByDevice
-                }
-                if missingDecryptKey {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    throw SoftApError.decryptionKeyUnavailable
-                }
-                if let bad = mismatchedId {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    throw SoftApError.mismatchedHead(expected: file.fileId, actual: bad)
-                }
-                if headErrorCode == 1 {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    throw SoftApError.fileMissingOnDevice(file.fileId)
-                }
-                if !headArrived && currentReceivedBytes == 0 {
-                    try? handle.close()
-                    try? FileManager.default.removeItem(at: opusURL)
-                    crypto.clearFile(currentFileIdStr)
-                    throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
-                }
+                    let reqHex = DeviceCommands.wsFileRequestHex(
+                        fileId: file.fileId,
+                        alreadyTransferred: AudioPartialResume.transportOffsetBytes(forFrames: existingFrames)
+                    )
+                    try await sendWebSocketFrame(SoftApWebSocketCodec.encodeClientText(reqHex), over: conn)
 
-                let timeoutSec = max(30, min(600, 30 + currentExpectedBytes / 8_000))
-                let fileDeadline = ContinuousClock.Instant.now + .seconds(timeoutSec)
-                while !cancelled && !wsClosedUnexpectedly
-                    && lastActivity.duration(to: .now) < .seconds(15)
-                    && ContinuousClock.Instant.now < fileDeadline {
-                    if rejectedByFirmware || missingDecryptKey || mismatchedId != nil || fileDone { break }
-                    if currentExpectedBytes > 0 && currentReceivedBytes >= currentExpectedBytes {
-                        // Drain trailing 1A/0A for up to 180ms so it cannot bleed into the next file in batch!
-                        let drainEnd = ContinuousClock.Instant.now + .milliseconds(180)
-                        while !fileDone && !cancelled && !wsClosedUnexpectedly && ContinuousClock.Instant.now < drainEnd {
-                            try? await Task.sleep(for: .milliseconds(30))
-                        }
+                    let headLimit = ContinuousClock.Instant.now + .seconds(20)
+                    while !cancelled && !wsClosedUnexpectedly && !headArrived && !currentResumeGapDetected && ContinuousClock.Instant.now < headLimit {
+                        try await Task.sleep(for: .milliseconds(60))
+                    }
+                    if cancelled {
+                        try? handle.synchronize()
+                        try? handle.close()
+                        currentSink = nil
+                        AudioPartialResume.savePartialHighlights(currentHighlights, in: recordingsDirectory, fileId: file.fileId)
+                        crypto.clearFile(currentFileIdStr)
                         break
                     }
-                    try await Task.sleep(for: .milliseconds(80))
-                }
+                    if currentResumeGapDetected && allowResumeForFile {
+                        try? handle.close()
+                        currentSink = nil
+                        crypto.clearFile(currentFileIdStr)
+                        allowResumeForFile = false
+                        continue
+                    }
+                    if rejectedByFirmware {
+                        try? handle.close()
+                        currentSink = nil
+                        if resumeBytes == 0 { try? FileManager.default.removeItem(at: partURL) }
+                        crypto.clearFile(currentFileIdStr)
+                        throw SoftApError.rejectedByDevice
+                    }
+                    if missingDecryptKey {
+                        try? handle.close()
+                        currentSink = nil
+                        if resumeBytes == 0 { try? FileManager.default.removeItem(at: partURL) }
+                        crypto.clearFile(currentFileIdStr)
+                        throw SoftApError.decryptionKeyUnavailable
+                    }
+                    if let bad = mismatchedId {
+                        try? handle.close()
+                        currentSink = nil
+                        if resumeBytes == 0 { try? FileManager.default.removeItem(at: partURL) }
+                        crypto.clearFile(currentFileIdStr)
+                        throw SoftApError.mismatchedHead(expected: file.fileId, actual: bad)
+                    }
+                    if headErrorCode == 1 {
+                        try? handle.close()
+                        currentSink = nil
+                        try? FileManager.default.removeItem(at: partURL)
+                        crypto.clearFile(currentFileIdStr)
+                        throw SoftApError.fileMissingOnDevice(file.fileId)
+                    }
+                    if !headArrived && currentReceivedBytes == resumeBytes {
+                        try? handle.close()
+                        currentSink = nil
+                        if resumeBytes == 0 { try? FileManager.default.removeItem(at: partURL) }
+                        crypto.clearFile(currentFileIdStr)
+                        throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
+                    }
 
-                try? handle.synchronize()
-                try? handle.close()
-                currentSink = nil
-                crypto.clearFile(currentFileIdStr)
+                    let timeoutSec = max(30, min(600, 30 + currentExpectedBytes / 8_000))
+                    let fileDeadline = ContinuousClock.Instant.now + .seconds(timeoutSec)
+                    while !cancelled && !wsClosedUnexpectedly
+                        && !currentResumeGapDetected
+                        && lastActivity.duration(to: .now) < .seconds(15)
+                        && ContinuousClock.Instant.now < fileDeadline {
+                        if rejectedByFirmware || missingDecryptKey || mismatchedId != nil || fileDone { break }
+                        if currentExpectedBytes > 0 && currentReceivedBytes >= currentExpectedBytes {
+                            // Drain trailing 1A/0A for up to 180ms so it cannot bleed into the next file in batch!
+                            let drainEnd = ContinuousClock.Instant.now + .milliseconds(180)
+                            while !fileDone && !cancelled && !wsClosedUnexpectedly && ContinuousClock.Instant.now < drainEnd {
+                                try? await Task.sleep(for: .milliseconds(30))
+                            }
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(80))
+                    }
 
-                if cancelled {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    break
-                }
-                if rejectedByFirmware {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    throw SoftApError.rejectedByDevice
-                }
-                if missingDecryptKey {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    throw SoftApError.decryptionKeyUnavailable
-                }
-                if let bad = mismatchedId {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    throw SoftApError.mismatchedHead(expected: file.fileId, actual: bad)
-                }
-                if currentReceivedBytes == 0 {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
-                }
-                if !fileDone && currentExpectedBytes > 0 && Double(currentReceivedBytes) < Double(currentExpectedBytes) * 0.95 {
-                    try? FileManager.default.removeItem(at: opusURL)
-                    throw SoftApError.incompleteTransfer(received: currentReceivedBytes, expected: currentExpectedBytes)
-                }
+                    try? handle.synchronize()
+                    try? handle.close()
+                    currentSink = nil
+                    crypto.clearFile(currentFileIdStr)
 
-                let oggURL = try OpusCodec.ensureOggURL(for: opusURL)
-                let playableURL = try OpusCodec.ensurePlayableURL(for: oggURL)
-                let pulled = PulledAudioResult(
-                    fileId: file.fileId,
-                    opusURL: opusURL,
-                    oggURL: oggURL,
-                    playableURL: playableURL,
-                    bytesReceived: currentReceivedBytes,
-                    highlightsMs: currentHighlights.sorted()
-                )
-                results.append(pulled)
-                onFileCompleted?(pulled)
-                progress.completedCount = results.count
-                progress.currentFileIndex = idx + 1
+                    if cancelled {
+                        AudioPartialResume.savePartialHighlights(currentHighlights, in: recordingsDirectory, fileId: file.fileId)
+                        break
+                    }
+                    if currentResumeGapDetected && allowResumeForFile {
+                        allowResumeForFile = false
+                        continue
+                    }
+                    if rejectedByFirmware {
+                        if resumeBytes == 0 { AudioPartialResume.clearPartial(in: recordingsDirectory, fileId: file.fileId) }
+                        throw SoftApError.rejectedByDevice
+                    }
+                    if missingDecryptKey {
+                        if resumeBytes == 0 { AudioPartialResume.clearPartial(in: recordingsDirectory, fileId: file.fileId) }
+                        throw SoftApError.decryptionKeyUnavailable
+                    }
+                    if let bad = mismatchedId {
+                        if resumeBytes == 0 { AudioPartialResume.clearPartial(in: recordingsDirectory, fileId: file.fileId) }
+                        throw SoftApError.mismatchedHead(expected: file.fileId, actual: bad)
+                    }
+                    if currentReceivedBytes == 0 {
+                        AudioPartialResume.clearPartial(in: recordingsDirectory, fileId: file.fileId)
+                        throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
+                    }
+                    if !fileDone && currentExpectedBytes > 0 && ((wsClosedUnexpectedly && currentReceivedBytes < currentExpectedBytes) || Double(currentReceivedBytes) < Double(currentExpectedBytes) * 0.95) {
+                        // Preserve aligned `.opus.part` + partial highlights on disk for seamless retry/resume!
+                        AudioPartialResume.savePartialHighlights(currentHighlights, in: recordingsDirectory, fileId: file.fileId)
+                        throw SoftApError.incompleteTransfer(received: currentReceivedBytes, expected: currentExpectedBytes)
+                    }
+
+                    try AudioPartialResume.finalizePartial(partURL, to: opusURL)
+                    try? FileManager.default.removeItem(at: AudioPartialResume.partialHighlightsURL(in: recordingsDirectory, fileId: file.fileId))
+                    let oggURL = try OpusCodec.ensureOggURL(for: opusURL)
+                    let playableURL = try OpusCodec.ensurePlayableURL(for: oggURL)
+                    try? FileManager.default.removeItem(at: opusURL)
+                    let pulled = PulledAudioResult(
+                        fileId: file.fileId,
+                        opusURL: opusURL,
+                        oggURL: oggURL,
+                        playableURL: playableURL,
+                        bytesReceived: currentReceivedBytes,
+                        highlightsMs: currentHighlights.sorted()
+                    )
+                    results.append(pulled)
+                    onFileCompleted?(pulled)
+                    progress.completedCount = results.count
+                    progress.currentFileIndex = idx + 1
+                    fileTransferred = true
+                }
             }
 
             if !cancelled {

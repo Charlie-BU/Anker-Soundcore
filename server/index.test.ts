@@ -4,7 +4,9 @@ import {
   buildVhostEndpoint,
   escapeHtml,
   extractMinuteToken,
+  FEISHU_SIMPLE_UPLOAD_LIMIT,
   generateInviteCode,
+  isDefaultRecordingTitle,
   isValidRecordingS3Key,
   mergeNumberArrays,
   parseFeishuTranscriptText,
@@ -12,6 +14,7 @@ import {
   safeEqualStrings,
   sanitizeSpeakerAliases,
   sha256Hex,
+  uploadBytesToFeishuDrive,
 } from "./index";
 
 describe("soundbean-api contracts", () => {
@@ -85,5 +88,95 @@ describe("soundbean-api contracts", () => {
     const oauthMissing = await app.request("https://soundbean.local/v1/feishu/oauth/callback");
     expect(oauthMissing.status).toBe(400);
     expect(await oauthMissing.text()).toContain("缺少飞书授权参数");
+  });
+
+  test("isDefaultRecordingTitle detects timestamp/default names while preserving custom titles", () => {
+    expect(isDefaultRecordingTitle("2026-12-19 13:24")).toBe(true);
+    expect(isDefaultRecordingTitle("实时录音 12:30")).toBe(true);
+    expect(isDefaultRecordingTitle("录音 1796438154")).toBe(true);
+    expect(isDefaultRecordingTitle("飞书妙记 abc123")).toBe(true);
+    expect(isDefaultRecordingTitle("Q4 架构评审结论")).toBe(false);
+    expect(isDefaultRecordingTitle("2026-12-19 Q4 架构评审")).toBe(false);
+    expect(isDefaultRecordingTitle("录音 方案评审")).toBe(false);
+  });
+
+  test("uploadBytesToFeishuDrive resolves root folder token and uses upload_all <= 20MB / 3-step chunked > 20MB", async () => {
+    // 1. Small file (<= 20MB) -> root_folder/meta -> single-shot upload_all with non-empty parent_node
+    const smallCalls: string[] = [];
+    let smallParentNode = "";
+    const smallFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      smallCalls.push(url);
+      if (url.endsWith("/drive/explorer/v2/root_folder/meta")) {
+        return new Response(JSON.stringify({ code: 0, data: { token: "fldcnRoot123" } }), { status: 200 });
+      }
+      const fd = init?.body as FormData;
+      smallParentNode = String(fd.get("parent_node") || "");
+      return new Response(JSON.stringify({ code: 0, data: { file_token: "ft_small_001" } }), { status: 200 });
+    }) as typeof fetch;
+    const smallToken = await uploadBytesToFeishuDrive(
+      new Uint8Array(1024),
+      "memo.ogg",
+      "u-token",
+      smallFetch,
+      "https://mock.feishu"
+    );
+    expect(smallToken).toBe("ft_small_001");
+    expect(smallParentNode).toBe("fldcnRoot123");
+    expect(smallCalls).toEqual([
+      "https://mock.feishu/drive/explorer/v2/root_folder/meta",
+      "https://mock.feishu/drive/v1/files/upload_all",
+    ]);
+
+    // 2. Large file (> 20MB, 21MB across 6 x 4MB chunks) -> root_folder/meta -> prepare -> 6x part -> finish
+    const largeSize = FEISHU_SIMPLE_UPLOAD_LIMIT + 1024 * 1024; // 21 MB
+    const largeBytes = new Uint8Array(largeSize);
+    const chunkBlockSize = 4 * 1024 * 1024;
+    const expectedBlocks = Math.ceil(largeSize / chunkBlockSize); // 6
+    const seenSteps: string[] = [];
+    let uploadedPartBytes = 0;
+    let prepareParentNode = "";
+
+    const largeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/drive/explorer/v2/root_folder/meta")) {
+        seenSteps.push("root_meta");
+        return new Response(JSON.stringify({ code: 0, data: { token: "fldcnRootLarge" } }), { status: 200 });
+      }
+      if (url.endsWith("/upload_prepare")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        prepareParentNode = String(body.parent_node || "");
+        seenSteps.push("prepare");
+        return new Response(
+          JSON.stringify({ code: 0, data: { upload_id: "up_999", block_size: chunkBlockSize, block_num: expectedBlocks } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/upload_part")) {
+        const fd = init?.body as FormData;
+        const seq = String(fd.get("seq"));
+        const sz = Number(fd.get("size"));
+        seenSteps.push(`part:${seq}`);
+        uploadedPartBytes += sz;
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+      }
+      if (url.endsWith("/upload_finish")) {
+        seenSteps.push("finish");
+        return new Response(JSON.stringify({ code: 0, data: { file_token: "ft_large_21mb" } }), { status: 200 });
+      }
+      return new Response("unexpected", { status: 404 });
+    }) as typeof fetch;
+
+    const largeToken = await uploadBytesToFeishuDrive(
+      largeBytes,
+      "long_meeting.ogg",
+      "u-token",
+      largeFetch,
+      "https://mock.feishu"
+    );
+    expect(largeToken).toBe("ft_large_21mb");
+    expect(prepareParentNode).toBe("fldcnRootLarge");
+    expect(uploadedPartBytes).toBe(largeSize);
+    expect(seenSteps).toEqual(["root_meta", "prepare", "part:0", "part:1", "part:2", "part:3", "part:4", "part:5", "finish"]);
   });
 });

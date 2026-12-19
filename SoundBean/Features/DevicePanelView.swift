@@ -22,13 +22,6 @@ struct DevicePanelView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                #if os(iOS)
-                Text("录音豆硬件")
-                    .font(Typo.pageTitle)
-                    .foregroundStyle(Palette.ink)
-                    .padding(.top, 4)
-                #endif
-
                 hardwareHeroCard
                 if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
                     SoftApProgressCard(workspace: workspace)
@@ -38,14 +31,15 @@ struct DevicePanelView: View {
                 offlineFilesCard
                 advancedDiagnosticsAndOtaCard
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 36)
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("录音豆硬件")
+        .navigationBarTitleDisplayMode(.large)
         #endif
         .background(Palette.app.ignoresSafeArea())
         .fileImporter(
@@ -122,7 +116,7 @@ struct DevicePanelView: View {
                 Spacer(minLength: 8)
 
                 BeanButton(
-                    title: workspace.ble.isConnected ? "断开" : (workspace.isSoftApSessionActive ? "取消快传" : "连接"),
+                    title: workspace.ble.isConnected ? "一键断开" : (workspace.isSoftApSessionActive ? "取消快传" : "连接"),
                     variant: workspace.ble.isConnected ? .secondary : (workspace.isSoftApSessionActive ? .danger : .primary),
                     size: .compact
                 ) {
@@ -371,87 +365,31 @@ struct DevicePanelView: View {
     private var offlineFilesCard: some View {
         SettingsGroupCard(
             "机身离线录音 (\(workspace.deviceFiles.count))",
-            subtitle: "查看录音豆 64GB 存储内的原始文件，支持单条蓝牙拉取与 Wi-Fi 批量快传",
+            subtitle: "查看录音豆 64GB 存储内的原始文件，连接后自动排队同步上云并支持断点续传",
             systemImage: "internaldrive"
         ) {
             if workspace.ble.isConnected {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     BeanButton(title: "刷新", systemImage: "arrow.clockwise", variant: .subtle, size: .compact) {
                         Task { @MainActor in await workspace.refreshDeviceFiles() }
                     }
-                    if !workspace.deviceFiles.isEmpty {
+                    if !workspace.unpulledDeviceFiles.isEmpty || !workspace.deviceFiles.isEmpty {
                         BeanButton(title: "Wi-Fi 快传", systemImage: "wifi", variant: .primary, size: .compact) {
-                            Task { @MainActor in await workspace.openBatchSoftAp() }
+                            Task { @MainActor in await workspace.switchRemainingToWifiFastTransfer() }
                         }
                     }
                 }
             }
         } content: {
             if workspace.deviceFiles.isEmpty {
-                Text(workspace.ble.isConnected ? "录音豆机身暂无未清理的离线文件。" : "连接录音豆蓝牙后即可读取机身存储的全部录音。")
+                Text(workspace.ble.isConnected ? "录音豆机身暂无离线文件。" : "连接录音豆蓝牙后即可读取机身存储的全部录音。")
                     .font(Typo.secondaryBody)
                     .foregroundStyle(Palette.inkSecondary)
             } else {
-                VStack(spacing: 11) {
+                VStack(spacing: 12) {
                     ForEach(Array(workspace.deviceFiles.enumerated()), id: \.element.id) { idx, entry in
-                        let alreadyPulled = workspace.store.recording(
-                            deviceSn: workspace.deviceInfo.serialNumber,
-                            deviceFileId: entry.fileId
-                        )?.localAudioFilename != nil
-                        let isPulling = workspace.pullingFileIds.contains(entry.fileId)
-
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(entry.defaultTitle)
-                                        .font(Typo.rowTitle)
-                                        .lineLimit(1)
-                                    if alreadyPulled {
-                                        StatusBadge(text: "已导出", tone: Palette.success)
-                                    }
-                                }
-                                Text("\(RecordingItem.formatTimestamp(ms: entry.durationMs)) · \(entry.sizeLabel) · ID \(entry.fileId)")
-                                    .font(Typo.sublabel.monospacedDigit())
-                                    .foregroundStyle(Palette.inkTertiary)
-                            }
-
-                            Spacer(minLength: 8)
-
-                            if isPulling {
-                                ProgressView(value: workspace.pullProgressByFileId[entry.fileId] ?? 0)
-                                    .frame(width: 72)
-                            } else {
-                                BeanButton(
-                                    title: alreadyPulled ? "重新拉取" : "蓝牙拉取",
-                                    variant: alreadyPulled ? .subtle : .secondary,
-                                    size: .compact
-                                ) {
-                                    Task { @MainActor in await workspace.pullSingleDeviceFile(entry) }
-                                }
-                                .disabled(!workspace.ble.isConnected)
-
-                                if workspace.ble.isConnected {
-                                    CircleIconButton(
-                                        symbol: "trash",
-                                        label: "从机身删除该文件",
-                                        diameter: 30,
-                                        iconSize: 12.5,
-                                        tint: Palette.danger
-                                    ) {
-                                        pendingDeleteFileId = entry.fileId
-                                    }
-                                    .confirmAction(
-                                        "从录音豆机身删除文件 \(entry.fileId)？",
-                                        isPresented: $pendingDeleteFileId.presenting(entry.fileId),
-                                        message: alreadyPulled ? "该录音已保存在本地与云端，机身删除后不可恢复。" : "该录音尚未导出到本地，机身删除后无法恢复。",
-                                        confirm: "从机身删除",
-                                        destructive: true
-                                    ) {
-                                        Task { @MainActor in await workspace.deleteDeviceFile(entry.fileId) }
-                                    }
-                                }
-                            }
-                        }
+                        let syncState = workspace.fileSyncState(for: entry)
+                        offlineFileRow(entry: entry, state: syncState)
 
                         if idx < workspace.deviceFiles.count - 1 {
                             Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
@@ -459,6 +397,107 @@ struct DevicePanelView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func offlineFileRow(entry: OfflineFileEntry, state: BeanFileSyncState) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(entry.defaultTitle)
+                    .font(Typo.rowTitle)
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                switch state {
+                case .syncedInCloud:
+                    StatusBadge(text: "已上云", tone: Palette.success, dot: true)
+                case .uploadingToCloud:
+                    StatusBadge(text: "上传云端中", tone: Palette.accentText, dot: true)
+                case .savedPendingCloud:
+                    StatusBadge(text: "待上云", tone: Palette.inkSecondary)
+                case .transferring(let progress, _, _):
+                    StatusBadge(text: "同步中 \(Int((progress * 100).rounded()))%", tone: Palette.accentText, dot: true)
+                case .queued(let pos):
+                    StatusBadge(text: "排队 #\(pos)", tone: Palette.inkSecondary)
+                case .paused(let received, let expected):
+                    let pct = expected > 0 ? Int((Double(received) / Double(expected) * 100).rounded()) : 0
+                    StatusBadge(text: "断点 \(pct)%", tone: Palette.warning)
+                case .onBeanOnly:
+                    StatusBadge(text: "仅在录音豆", tone: Palette.warning)
+                }
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Text("\(RecordingItem.formatTimestamp(ms: entry.durationMs)) · \(entry.sizeLabel)")
+                    .font(Typo.sublabel.monospacedDigit())
+                    .foregroundStyle(Palette.inkTertiary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                switch state {
+                case .syncedInCloud, .savedPendingCloud:
+                    // Completed items never display a progress bar — only clean cloud status + optional hardware delete.
+                    if workspace.ble.isConnected {
+                        beanDeleteButton(entry: entry, alreadySynced: state == .syncedInCloud)
+                    }
+                case .uploadingToCloud:
+                    ProgressView()
+                        .controlSize(.mini)
+                case .transferring:
+                    BeanButton(title: "中止", variant: .danger, size: .compact) {
+                        workspace.pauseOrAbortFileSync(entry.fileId)
+                    }
+                case .queued:
+                    BeanButton(title: "中止", variant: .subtle, size: .compact) {
+                        workspace.pauseOrAbortFileSync(entry.fileId)
+                    }
+                case .paused:
+                    BeanButton(title: "断点续传", systemImage: "play.fill", variant: .secondary, size: .compact) {
+                        workspace.enqueueBleSync(entry)
+                    }
+                    .disabled(!workspace.ble.isConnected)
+                    if workspace.ble.isConnected {
+                        beanDeleteButton(entry: entry, alreadySynced: false)
+                    }
+                case .onBeanOnly:
+                    BeanButton(title: "同步上云", variant: .secondary, size: .compact) {
+                        workspace.enqueueBleSync(entry)
+                    }
+                    .disabled(!workspace.ble.isConnected)
+                    if workspace.ble.isConnected {
+                        beanDeleteButton(entry: entry, alreadySynced: false)
+                    }
+                }
+            }
+
+            if case .transferring(let progress, _, _) = state {
+                ProgressView(value: progress)
+                    .tint(Palette.accent)
+            }
+        }
+    }
+
+    private func beanDeleteButton(entry: OfflineFileEntry, alreadySynced: Bool) -> some View {
+        CircleIconButton(
+            symbol: "trash",
+            label: "从机身删除该文件",
+            diameter: 32,
+            iconSize: 13,
+            tint: Palette.danger
+        ) {
+            pendingDeleteFileId = entry.fileId
+        }
+        .confirmAction(
+            "从录音豆机身删除「\(entry.defaultTitle)」？",
+            isPresented: $pendingDeleteFileId.presenting(entry.fileId),
+            message: alreadySynced ? "该录音已同步至云端，从机身删除仅释放录音豆存储空间。" : "该录音尚未同步至云端，从机身删除后将无法恢复。",
+            confirm: "从机身删除",
+            destructive: true
+        ) {
+            Task { @MainActor in await workspace.deleteDeviceFile(entry.fileId) }
         }
     }
 

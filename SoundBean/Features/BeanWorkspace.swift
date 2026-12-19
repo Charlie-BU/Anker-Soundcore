@@ -60,6 +60,16 @@ struct PendingPairConfirmation: Sendable, Equatable, Identifiable {
     var id: String { "\(endpoint)|\(inviteCode)" }
 }
 
+enum BeanFileSyncState: Equatable, Sendable {
+    case syncedInCloud
+    case uploadingToCloud
+    case savedPendingCloud
+    case transferring(progress: Double, receivedBytes: Int, expectedBytes: Int)
+    case queued(position: Int)
+    case paused(receivedBytes: Int, expectedBytes: Int)
+    case onBeanOnly
+}
+
 /// Central `@MainActor @Observable` workspace orchestrator uniting D3200 BLE/SoftAP/OTA,
 /// Opus/CAF audio, Local/Railway cloud sync, Feishu Minutes, and Apple/Soniox/MOSS AI engines.
 @MainActor
@@ -94,8 +104,11 @@ final class BeanWorkspace {
     var authStatus: DeviceAuthStatus = .unknown
     var encryptionReady = false
     var deviceFiles: [OfflineFileEntry] = []
-    var pullingFileIds: Set<UInt32> = []
-    var pullProgressByFileId: [UInt32: Double] = [:]
+    var activeBlePullFileId: UInt32?
+    var bleSyncQueue: [UInt32] = []
+    var blePullProgressByFileId: [UInt32: Double] = [:]
+    var blePullReceivedBytesByFileId: [UInt32: Int] = [:]
+    var blePausedBytesByFileId: [UInt32: Int] = [:]
     var isRecordingOnBean = false
     var recordingStartedAt: Date?
     var liveSpeech = LiveSpeechSnapshot()
@@ -125,6 +138,9 @@ final class BeanWorkspace {
     private var softApSubnetWatchTask: Task<Void, Never>?
     private var pendingSoftApTargets: [OfflineFileEntry] = []
     private var isRunningSoftApTransfer = false
+    private var bleQueueTask: Task<Void, Never>?
+    private var bleQueueGeneration: UInt64 = 0
+    private var userPausedFileIds: Set<UInt32> = []
 
     init(baseDirectory: URL? = nil, enableNetworkMonitor: Bool = true) {
         let recordingStore = RecordingStore(baseDirectory: baseDirectory)
@@ -157,6 +173,7 @@ final class BeanWorkspace {
         self.appleSpeech = AppleSpeechEngine()
         self.soniox = SonioxEngine()
         self.mossQueue = MossDiarizeQueue(store: recordingStore)
+        self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: recordingStore.recordingsDirectory)
 
         wireCallbacks()
 
@@ -184,11 +201,55 @@ final class BeanWorkspace {
         }
     }
 
-    var unpulledDeviceFiles: [OfflineFileEntry] {
+    func isDeviceFileSynced(_ entry: OfflineFileEntry) -> Bool {
         let sn = deviceInfo.serialNumber
-        return deviceFiles.filter { entry in
-            store.recording(deviceSn: sn, deviceFileId: entry.fileId)?.localAudioFilename == nil
+        guard let rec = store.recording(deviceSn: sn, deviceFileId: entry.fileId) else { return false }
+        return rec.audioS3Key != nil || rec.localAudioFilename != nil
+    }
+
+    var unpulledDeviceFiles: [OfflineFileEntry] {
+        deviceFiles.filter { !isDeviceFileSynced($0) }
+    }
+
+    var isSyncingAnyBeanFile: Bool {
+        activeBlePullFileId != nil || !bleSyncQueue.isEmpty
+    }
+
+    func fileSyncState(for entry: OfflineFileEntry) -> BeanFileSyncState {
+        let sn = deviceInfo.serialNumber
+        if let rec = store.recording(deviceSn: sn, deviceFileId: entry.fileId),
+           (rec.audioS3Key != nil || rec.localAudioFilename != nil) {
+            if rec.syncStatus == .synced && rec.audioS3Key != nil {
+                return .syncedInCloud
+            }
+            if syncEngine.isPaired && (rec.syncStatus == .uploading || rec.syncStatus == .pendingUpload) {
+                return .uploadingToCloud
+            }
+            return .savedPendingCloud
         }
+        if activeBlePullFileId == entry.fileId {
+            let received = blePullReceivedBytesByFileId[entry.fileId] ?? blePausedBytesByFileId[entry.fileId] ?? 0
+            let expected = max(entry.payloadBytes, received)
+            let progress = blePullProgressByFileId[entry.fileId] ?? (expected > 0 ? min(1.0, Double(received) / Double(expected)) : 0)
+            return .transferring(progress: progress, receivedBytes: received, expectedBytes: expected)
+        }
+        if let idx = bleSyncQueue.firstIndex(of: entry.fileId) {
+            return .queued(position: idx + 1)
+        }
+        if let pausedBytes = blePausedBytesByFileId[entry.fileId], pausedBytes > 0 {
+            return .paused(receivedBytes: pausedBytes, expectedBytes: max(entry.payloadBytes, pausedBytes))
+        }
+        return .onBeanOnly
+    }
+
+    func isRecordingDeletableFromBean(_ item: RecordingItem) -> Bool {
+        guard ble.isConnected, let fid = item.deviceFileId else { return false }
+        if let recSn = item.deviceSn, !recSn.isEmpty,
+           !deviceInfo.serialNumber.isEmpty,
+           recSn.caseInsensitiveCompare(deviceInfo.serialNumber) != .orderedSame {
+            return false
+        }
+        return deviceFiles.contains(where: { $0.fileId == fid })
     }
 
     var isSoftApSessionActive: Bool {
@@ -199,7 +260,7 @@ final class BeanWorkspace {
         if isRecordingOnBean || realtimeStream.snapshot.active || isLocalMicStreaming {
             return .recording
         }
-        if !pullingFileIds.isEmpty || isSoftApSessionActive || syncEngine.isSyncing {
+        if isSyncingAnyBeanFile || isSoftApSessionActive || syncEngine.isSyncing {
             return .syncing
         }
         if ble.isConnecting || ble.isScanning || isAutoReconnecting {
@@ -213,6 +274,12 @@ final class BeanWorkspace {
     private func wireCallbacks() {
         ble.onDeviceDiscovered = { [weak self] dev in
             self?.handleDiscoveredDeviceForAutoReconnect(dev)
+        }
+        ble.onRestoredPeripheral = { [weak self] peripheralId, name in
+            guard let self, !self.explicitUserDisconnect, !self.ble.isConnected, !self.ble.isConnecting else { return }
+            Task { @MainActor in
+                try? await self.connectToDevice(peripheralId: peripheralId, nameHint: name, cancelAutoReconnect: false)
+            }
         }
         packetSubId = ble.subscribePackets { [weak self] pkt in
             self?.handleBlePacket(pkt)
@@ -450,6 +517,7 @@ final class BeanWorkspace {
     private func handleDisconnected() {
         isPerformingHandshake = false
         stopBatteryKeepaliveTask()
+        stopBleSyncQueue(keepBreakpoints: true)
         lastSyncedDeviceSignature = ""
         isRecordingOnBean = false
         recordingStartedAt = nil
@@ -551,7 +619,7 @@ final class BeanWorkspace {
                 guard !Task.isCancelled, let self else { break }
                 guard self.ble.isConnected,
                       !self.isPerformingHandshake,
-                      self.pullingFileIds.isEmpty,
+                      !self.isSyncingAnyBeanFile,
                       !self.isSoftApSessionActive,
                       !self.otaUpdater.isUpdating,
                       !self.realtimeStream.snapshot.active else { continue }
@@ -574,6 +642,8 @@ final class BeanWorkspace {
         }
         crypto.resetSession()
         encryptionReady = false
+        userPausedFileIds.removeAll()
+        blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
         realtimeStream.attach()
 
         // Allow GATT CCCD notification state to settle before issuing the first D3200 command (`PROTOCOL.md §4.1`).
@@ -615,7 +685,9 @@ final class BeanWorkspace {
             (pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt) && pkt.cmdId == RxCmd.fileListId
         }
         if ble.isConnected, handshakeGeneration == generation {
+            isPerformingHandshake = false
             startBatteryKeepaliveTask()
+            autoEnqueueUnsyncedBeanFiles()
         }
     }
 
@@ -837,28 +909,23 @@ final class BeanWorkspace {
                 let devShared = pkt.raw.subdata(in: 74..<106)
                 encryptionReady = crypto.completeHandshake(devicePublicKey: devPub, deviceSharedKey: devShared)
                 ble.log("2E/01 ECDH 文件解密握手: \(encryptionReady ? "成功" : "失败")")
+                if encryptionReady && !deviceFiles.isEmpty {
+                    autoEnqueueUnsyncedBeanFiles()
+                }
             }
 
         case (RxCmd.transportType, RxCmd.fileListId), (RxCmd.transportTypeAlt, RxCmd.fileListId):
             let withEnd = (pkt.cmdType == RxCmd.transportTypeAlt)
             let parsedList = OfflineFileList.parse(pkt.payload, withEndTime: withEnd)
             deviceFiles = parsedList.files.sorted { $0.fileId > $1.fileId }
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
             ble.log("收到设备文件清单：\(deviceFiles.count) 条")
             if let activeTs = parsedList.currentTransportTimestamp, activeTs > 0, isRecordingOnBean {
                 Task { @MainActor in
                     await self.realtimeStream.startForFile(activeTs)
                 }
             }
-            if store.preferences.autoPullOnConnect, !isRecordingOnBean, encryptionReady {
-                let smallUnpulled = unpulledDeviceFiles.filter { $0.payloadBytes <= 2_500_000 }.prefix(2)
-                if !smallUnpulled.isEmpty {
-                    Task { @MainActor in
-                        for f in smallUnpulled {
-                            await self.pullSingleDeviceFile(f, deleteFromBeanAfterVerify: false)
-                        }
-                    }
-                }
-            }
+            autoEnqueueUnsyncedBeanFiles()
 
         case (RxCmd.audioType, RxCmd.audioControlId):
             ble.log("18/82 录音状态确认 ok=\(pkt.isSuccess)")
@@ -885,6 +952,10 @@ final class BeanWorkspace {
         guard ble.isConnected else {
             showError("请先连接安克录音豆。")
             return
+        }
+        if isSyncingAnyBeanFile {
+            stopBleSyncQueue(keepBreakpoints: true)
+            try? await Task.sleep(for: .milliseconds(160))
         }
         do {
             liveOpusDecoder = try? StreamingOpusDecoder(targetSampleRate: 16_000)
@@ -979,8 +1050,26 @@ final class BeanWorkspace {
         }
     }
 
-    func deleteRecording(id: String) {
+    func deleteRecording(id: String, alsoDeleteFromBean: Bool = false) async {
         let lower = id.lowercased()
+        let existing = store.recording(byId: lower)
+
+        if alsoDeleteFromBean {
+            guard let existing, isRecordingDeletableFromBean(existing), let fid = existing.deviceFileId else {
+                showError("彻底删除需要连接对应的安克录音豆蓝牙。")
+                return
+            }
+            let ok = await eraseDeviceFileOnHardware(fid)
+            guard ok else {
+                showError("录音豆拒绝删除该机身文件或指令超时，已中止操作。")
+                return
+            }
+            store.clearBeanFileCloudDeleted(deviceSn: existing.deviceSn ?? deviceInfo.serialNumber, fileId: fid)
+        } else if let fid = existing?.deviceFileId {
+            // Remember cloud-only deletion so auto-sync on next reconnect does not resurrect this file from the Bean.
+            store.markBeanFileCloudDeleted(deviceSn: existing?.deviceSn ?? deviceInfo.serialNumber, fileId: fid)
+        }
+
         if playback.activeRecordingId == lower {
             playback.stop()
         }
@@ -991,9 +1080,29 @@ final class BeanWorkspace {
             activeLiveRecordingId = nil
         }
         store.delete(id: lower)
+        showNotice(alsoDeleteFromBean ? "已彻底删除（云端与录音豆机身）" : "已删除云端记录")
         if store.preferences.autoCloudSync {
-            Task { @MainActor in await self.syncEngine.syncNow() }
+            await syncEngine.syncNow()
         }
+    }
+
+    var clearableAudioCacheBytes: Int64 {
+        let liveExclusions: Set<String> = Set([realtimeStream.snapshot.opusURL?.lastPathComponent].compactMap { $0 })
+        return store.clearableAudioCacheBytes(excludingFilenames: liveExclusions)
+    }
+
+    @discardableResult
+    func clearAudioCache() -> Int64 {
+        if let activeId = playback.activeRecordingId,
+           let rec = store.recording(byId: activeId),
+           rec.syncStatus == .synced && rec.audioS3Key != nil {
+            playback.stop()
+        }
+        let liveExclusions: Set<String> = Set([realtimeStream.snapshot.opusURL?.lastPathComponent].compactMap { $0 })
+        let freed = store.clearSyncedAudioCache(excludingFilenames: liveExclusions)
+        let mb = Double(freed) / 1_048_576.0
+        showNotice(freed > 0 ? String(format: "已清除 %.1f MB 本地缓存", mb) : "当前没有可清理的缓存")
+        return freed
     }
 
     private func finalizeLiveRecording(fileId: UInt32, oggURL: URL, highlights: [Int]) async {
@@ -1210,54 +1319,227 @@ final class BeanWorkspace {
         }
     }
 
-    // MARK: - BLE Offline Pull & SoftAP Batch Wi-Fi Export
+    // MARK: - BLE Serial FIFO Sync Queue, Breakpoint Resume & SoftAP Batch Wi-Fi Export
 
-    func pullSingleDeviceFile(_ file: OfflineFileEntry, deleteFromBeanAfterVerify: Bool = false) async {
-        guard !pullingFileIds.contains(file.fileId) else { return }
-        if ble.isConnected && (!encryptionReady || !crypto.hasSession) {
-            _ = await ensureEncryptionSession(timeout: .seconds(3))
+    func enqueueBleSync(_ file: OfflineFileEntry, userInitiated: Bool = true) {
+        guard ble.isConnected else {
+            if userInitiated { showError("请先连接安克录音豆蓝牙。") }
+            return
         }
-        pullingFileIds.insert(file.fileId)
-        pullProgressByFileId[file.fileId] = 0
-        defer {
-            pullingFileIds.remove(file.fileId)
-            pullProgressByFileId.removeValue(forKey: file.fileId)
+        guard !isSoftApSessionActive else {
+            if userInitiated { showNotice("当前正处于 Wi-Fi 快传模式，请先完成或取消快传。") }
+            return
         }
+        if userInitiated {
+            userPausedFileIds.remove(file.fileId)
+            store.clearBeanFileCloudDeleted(deviceSn: deviceInfo.serialNumber, fileId: file.fileId)
+        }
+        if activeBlePullFileId == file.fileId || bleSyncQueue.contains(file.fileId) {
+            return
+        }
+        bleSyncQueue.append(file.fileId)
+        startBleSyncQueueIfNeeded()
+    }
 
-        do {
-            let pulled = try await blePuller.pullFile(file) { [weak self] received, expected in
-                guard let self, expected > 0 else { return }
-                self.pullProgressByFileId[file.fileId] = min(1.0, Double(received) / Double(expected))
-            }
-            let saved = ingestPulledResult(pulled, entry: file)
-            if selectedTab == .library {
-                selectedRecordingId = saved.id
-            }
-            showNotice("已导出「\(saved.title)」")
+    func autoEnqueueUnsyncedBeanFiles() {
+        guard store.preferences.autoPullOnConnect,
+              ble.isConnected,
+              encryptionReady,
+              !isPerformingHandshake,
+              !isRecordingOnBean,
+              !isSoftApSessionActive else { return }
 
-            if deleteFromBeanAfterVerify, FileManager.default.fileExists(atPath: pulled.playableURL.path) {
-                await deleteDeviceFile(file.fileId)
+        let sn = deviceInfo.serialNumber
+        let candidates = unpulledDeviceFiles
+            .filter {
+                !userPausedFileIds.contains($0.fileId)
+                    && !store.isBeanFileCloudDeleted(deviceSn: sn, fileId: $0.fileId)
             }
-            if store.preferences.autoTranscribeAfterPull {
-                await transcribeRecording(saved.id)
+            .sorted { a, b in
+                let aHasPart = (blePausedBytesByFileId[a.fileId] ?? 0) > 0
+                let bHasPart = (blePausedBytesByFileId[b.fileId] ?? 0) > 0
+                if aHasPart != bHasPart { return aHasPart && !bHasPart }
+                return a.payloadBytes < b.payloadBytes
             }
-            if store.preferences.autoCloudSync {
-                await syncEngine.syncNow()
+
+        var added = false
+        for file in candidates {
+            if activeBlePullFileId != file.fileId && !bleSyncQueue.contains(file.fileId) {
+                bleSyncQueue.append(file.fileId)
+                added = true
             }
-        } catch {
-            showError(error.localizedDescription)
         }
+        if added || (!bleSyncQueue.isEmpty && bleQueueTask == nil) {
+            startBleSyncQueueIfNeeded()
+        }
+    }
+
+    func pauseOrAbortFileSync(_ fileId: UInt32) {
+        userPausedFileIds.insert(fileId)
+        bleSyncQueue.removeAll { $0 == fileId }
+        if activeBlePullFileId == fileId {
+            blePuller.cancel(fileId: fileId)
+        }
+    }
+
+    private func stopBleSyncQueue(keepBreakpoints: Bool) {
+        bleQueueGeneration &+= 1
+        bleQueueTask?.cancel()
+        bleQueueTask = nil
+        blePuller.cancel()
+        bleSyncQueue.removeAll()
+        activeBlePullFileId = nil
+        blePullProgressByFileId.removeAll()
+        blePullReceivedBytesByFileId.removeAll()
+        if keepBreakpoints {
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
+        }
+    }
+
+    private func startBleSyncQueueIfNeeded() {
+        guard bleQueueTask == nil else { return }
+        bleQueueGeneration &+= 1
+        let myGen = bleQueueGeneration
+        bleQueueTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.bleQueueGeneration == myGen {
+                    self.bleQueueTask = nil
+                    self.activeBlePullFileId = nil
+                }
+            }
+
+            while !Task.isCancelled && self.bleQueueGeneration == myGen && !self.bleSyncQueue.isEmpty {
+                guard self.ble.isConnected && !self.isSoftApSessionActive && !self.isRecordingOnBean else {
+                    self.bleSyncQueue.removeAll()
+                    break
+                }
+                let nextId = self.bleSyncQueue.removeFirst()
+                guard let file = self.deviceFiles.first(where: { $0.fileId == nextId }) else { continue }
+                if self.userPausedFileIds.contains(file.fileId) { continue }
+
+                if !self.encryptionReady || !self.crypto.hasSession {
+                    let ok = await self.ensureEncryptionSession(timeout: .seconds(4))
+                    if !ok {
+                        self.bleSyncQueue.removeAll()
+                        self.showError(BlePullError.decryptionKeyUnavailable.localizedDescription)
+                        break
+                    }
+                }
+
+                let existingBytes = self.blePausedBytesByFileId[file.fileId] ?? 0
+                let initialProgress = file.payloadBytes > 0
+                    ? min(0.99, Double(existingBytes) / Double(file.payloadBytes))
+                    : 0
+                self.activeBlePullFileId = file.fileId
+                self.blePullReceivedBytesByFileId[file.fileId] = existingBytes
+                self.blePullProgressByFileId[file.fileId] = initialProgress
+
+                do {
+                    let pulled = try await self.blePuller.pullFile(file) { [weak self] received, expected in
+                        guard let self, self.bleQueueGeneration == myGen else { return }
+                        self.blePullReceivedBytesByFileId[file.fileId] = received
+                        if expected > 0 {
+                            self.blePullProgressByFileId[file.fileId] = min(1.0, Double(received) / Double(expected))
+                        }
+                    }
+
+                    // Immediately clear progress bar BEFORE cloud upload / AI pipeline so completed items never show stuck bars!
+                    if self.bleQueueGeneration == myGen {
+                        self.activeBlePullFileId = nil
+                        self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                        self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    }
+                    self.blePausedBytesByFileId.removeValue(forKey: file.fileId)
+
+                    let saved = self.ingestPulledResult(pulled, entry: file)
+                    self.showNotice("已同步「\(saved.title)」，正在后台上云")
+
+                    Task { @MainActor [weak self] in
+                        await self?.postIngestCloudAndAiPipeline(recordingIds: [saved.id])
+                    }
+                    guard self.bleQueueGeneration == myGen else { break }
+                } catch is CancellationError {
+                    self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
+                    guard self.bleQueueGeneration == myGen else { break }
+                    self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                    self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    break
+                } catch BlePullError.cancelled {
+                    self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
+                    guard self.bleQueueGeneration == myGen else { break }
+                    self.activeBlePullFileId = nil
+                    self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                    self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    if self.userPausedFileIds.contains(file.fileId) {
+                        self.showNotice("已中止「\(file.defaultTitle)」的同步，进度已保留")
+                    }
+                    // Brief settle before requesting the next queued file so stray packets from the cancelled pull drain cleanly.
+                    try? await Task.sleep(for: .milliseconds(220))
+                } catch let BlePullError.incompleteTransfer(received, _) {
+                    self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
+                    guard self.bleQueueGeneration == myGen else { break }
+                    self.activeBlePullFileId = nil
+                    self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                    self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    if !self.ble.isConnected {
+                        self.bleSyncQueue.removeAll()
+                        break
+                    }
+                    self.showError("「\(file.defaultTitle)」同步中断（已保留 \(received / 1024) KB 断点），重连后自动续传。")
+                } catch {
+                    self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
+                    guard self.bleQueueGeneration == myGen else { break }
+                    self.activeBlePullFileId = nil
+                    self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                    self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    self.showError(error.localizedDescription)
+                    if !self.ble.isConnected {
+                        self.bleSyncQueue.removeAll()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func postIngestCloudAndAiPipeline(recordingIds: [String]) async {
+        guard !recordingIds.isEmpty else { return }
+        if store.preferences.autoCloudSync && syncEngine.isPaired {
+            await syncEngine.syncNow()
+        }
+        // When Feishu is connected on Railway + autoPushFeishu is enabled, Railway pushes to Feishu Minutes
+        // and polls back speaker-diarized transcript + real AI minutes automatically (don't overwrite with Apple Dictation!).
+        if syncEngine.isPaired && syncEngine.feishuStatus.connected && store.preferences.autoPushFeishu {
+            syncEngine.startFeishuArtifactPollerIfNeeded()
+            return
+        }
+        if store.preferences.autoTranscribeAfterPull {
+            for id in recordingIds.prefix(3) {
+                await transcribeRecording(id)
+            }
+        }
+    }
+
+    func switchRemainingToWifiFastTransfer() async {
+        stopBleSyncQueue(keepBreakpoints: true)
+        try? await Task.sleep(for: .milliseconds(160))
+        await openBatchSoftAp()
     }
 
     func openBatchSoftAp() async {
         let targets = unpulledDeviceFiles.isEmpty ? deviceFiles : unpulledDeviceFiles
         guard !targets.isEmpty else {
-            showNotice("录音豆上没有待导出的离线录音。")
+            showNotice("录音豆上没有待同步的离线录音。")
             return
         }
         guard !isRecordingOnBean else {
             showError("录音豆正在录音中，请先停止录音后再启动 Wi-Fi 快传。")
             return
+        }
+        if isSyncingAnyBeanFile {
+            stopBleSyncQueue(keepBreakpoints: true)
+            try? await Task.sleep(for: .milliseconds(150))
         }
         if ble.isConnected && (!encryptionReady || !crypto.hasSession) {
             let ready = await ensureEncryptionSession(timeout: .seconds(4))
@@ -1306,7 +1588,12 @@ final class BeanWorkspace {
                 guard !Task.isCancelled, let self else { return }
                 guard self.softAp.progress.phase == .awaitingJoin else { return }
                 if self.softAp.isOnSoftApSubnet(endpoint) {
-                    await self.runBatchSoftApTransfer(endpoint: endpoint)
+                    // Clear watcher reference FIRST and spawn an independent Task so `runBatchSoftApTransfer`
+                    // never cancels its own executing task (`Swift.CancellationError` code 1).
+                    self.softApSubnetWatchTask = nil
+                    Task { @MainActor [weak self] in
+                        await self?.runBatchSoftApTransfer(endpoint: endpoint)
+                    }
                     return
                 }
             }
@@ -1319,7 +1606,7 @@ final class BeanWorkspace {
             ? pendingSoftApTargets
             : (unpulledDeviceFiles.isEmpty ? deviceFiles : unpulledDeviceFiles)
         guard !targets.isEmpty else {
-            showError("未找到待导出的离线录音清单，请取消后重新连接蓝牙。")
+            showError("未找到待同步的录音清单，请取消后等待蓝牙自动重连。")
             return
         }
         softApSubnetWatchTask?.cancel()
@@ -1332,6 +1619,7 @@ final class BeanWorkspace {
         do {
             _ = try await softAp.transferFiles(endpoint: endpoint, files: targets) { [weak self] res in
                 guard let self else { return }
+                self.blePausedBytesByFileId.removeValue(forKey: res.fileId)
                 if let entry = targets.first(where: { $0.fileId == res.fileId }) {
                     let item = self.ingestPulledResult(res, entry: entry)
                     savedIds.append(item.id)
@@ -1340,29 +1628,31 @@ final class BeanWorkspace {
             }
             guard softAp.progress.phase == .done else { return }
             pendingSoftApTargets = []
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
             if let firstId = savedIds.first, selectedTab == .library, selectedRecordingId == nil {
                 selectedRecordingId = firstId
             }
-            showNotice("Wi-Fi 高速导出完成（共 \(savedIds.count) 条录音），正在自动恢复蓝牙连接…")
+            showNotice("Wi-Fi 高速同步完成（共 \(savedIds.count) 条录音），正在后台上云并恢复蓝牙…")
             scheduleAutoReconnect(immediate: false)
 
-            if store.preferences.autoTranscribeAfterPull {
-                for id in savedIds.prefix(3) {
-                    await transcribeRecording(id)
-                }
-            }
-            if store.preferences.autoCloudSync {
-                await syncEngine.syncNow()
+            let batchIds = savedIds
+            Task { @MainActor [weak self] in
+                await self?.postIngestCloudAndAiPipeline(recordingIds: batchIds)
             }
         } catch let SoftApError.notJoinedHotspot(ssid, _) {
             showError("尚未检测到接入热点「\(ssid)」（密码已复制），在系统 Wi-Fi 中连接后将自动开始。")
             startSoftApSubnetWatcher(endpoint: endpoint)
         } catch SoftApError.cancelled {
             pendingSoftApTargets = []
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
         } catch {
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
             showError(error.localizedDescription)
-            if !savedIds.isEmpty && store.preferences.autoCloudSync {
-                Task { @MainActor in await self.syncEngine.syncNow() }
+            if !savedIds.isEmpty {
+                let batchIds = savedIds
+                Task { @MainActor [weak self] in
+                    await self?.postIngestCloudAndAiPipeline(recordingIds: batchIds)
+                }
             }
         }
     }
@@ -1372,6 +1662,7 @@ final class BeanWorkspace {
         softApSubnetWatchTask = nil
         pendingSoftApTargets = []
         softAp.cancel()
+        blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
         if !ble.isConnected && !explicitUserDisconnect {
             scheduleAutoReconnect(immediate: false)
         }
@@ -1394,11 +1685,33 @@ final class BeanWorkspace {
         return store.upsert(item, markPendingSync: true)
     }
 
+    @discardableResult
+    private func eraseDeviceFileOnHardware(_ fileId: UInt32) async -> Bool {
+        guard ble.isConnected else { return false }
+        pauseOrAbortFileSync(fileId)
+        try? await Task.sleep(for: .milliseconds(120))
+        let ack = await sendAndWaitPacket(DeviceCommands.deleteFile(fileId), timeout: .seconds(3)) { pkt in
+            (pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt) && pkt.cmdId == RxCmd.deleteId
+        }
+        guard let ack, ack.isSuccess else {
+            return false
+        }
+        AudioPartialResume.clearPartial(in: store.recordingsDirectory, fileId: fileId)
+        blePausedBytesByFileId.removeValue(forKey: fileId)
+        deviceFiles.removeAll { $0.fileId == fileId }
+        try? await Task.sleep(for: .milliseconds(200))
+        await refreshDeviceFiles()
+        return true
+    }
+
     func deleteDeviceFile(_ fileId: UInt32) async {
         guard ble.isConnected else { return }
-        try? await ble.writeFrame(DeviceCommands.deleteFile(fileId))
-        try? await Task.sleep(for: .milliseconds(220))
-        await refreshDeviceFiles()
+        let ok = await eraseDeviceFileOnHardware(fileId)
+        if ok {
+            store.clearBeanFileCloudDeleted(deviceSn: deviceInfo.serialNumber, fileId: fileId)
+        } else {
+            showError("录音豆删除机身文件失败或超时，请保持蓝牙连接后重试。")
+        }
     }
 
     func toggleFindMy(_ enabled: Bool) async {

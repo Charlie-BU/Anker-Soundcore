@@ -454,6 +454,34 @@ enum ProtocolContractChecks {
         var besStream = BesOtaCodec.encode(opcode: 0x99, payload: BesOtaCodec.userMagic)
         let besMsgs = BesOtaCodec.decodeMessages(&besStream)
         try expect(besMsgs.count == 1 && besMsgs[0].opcode == 0x99 && besMsgs[0].payload == Data("BEST".utf8) && besStream.isEmpty, "BES OTA raw framing")
+
+        // Breakpoint resume partial alignment, overlap deduplication, and forward-gap detection
+        let partialTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-partial-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: partialTmpDir) }
+        let partURL = AudioPartialResume.partialURL(in: partialTmpDir, fileId: 777)
+        try FileManager.default.createDirectory(at: partURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Write 3 complete 160B frames + 47 trailing garbage bytes -> must align down to 480B (3 frames)
+        try Data(repeating: 0xAB, count: 3 * 160 + 47).write(to: partURL)
+        let (appendHandle, existingFrames) = try AudioPartialResume.prepareAppendHandle(at: partURL)
+        try? appendHandle.close()
+        try expect(existingFrames == 3, "Unaligned partial truncates cleanly to 3 complete 160B frames")
+        try expect(AudioPartialResume.transportOffsetBytes(forFrames: 500) == 500 * 166, "1A/07 alreadyTransferred uses 166B D3200 transport frame stride")
+        try expect(AudioPartialResume.listPartials(in: partialTmpDir)[777] == 480, "listPartials reports exact aligned breakpoint bytes")
+        AudioPartialResume.savePartialHighlights([420, 120], in: partialTmpDir, fileId: 777)
+        try expect(AudioPartialResume.loadPartialHighlights(in: partialTmpDir, fileId: 777) == [120, 420], "Partial highlights persist sorted across resume")
+
+        let mkSlice: (UInt32) -> TransportSliceParser.DecodedSlice = { seq in
+            TransportSliceParser.DecodedSlice(sequence: seq, flags: 0, opusFrame: Data(repeating: UInt8(seq & 0xFF), count: 160), highlightMs: nil)
+        }
+        var expectedFrame = 10
+        var resumeSynced = false
+        let overlapRes = AudioPartialResume.filterResumableSlices([mkSlice(8), mkSlice(9), mkSlice(10), mkSlice(11)], expectedNextFrame: &expectedFrame, resumeSynced: &resumeSynced)
+        try expect(!overlapRes.gapDetected && resumeSynced && overlapRes.accepted.map(\.sequence) == [10, 11] && expectedFrame == 12, "Resume skips overlapping frames 8-9 and appends 10-11 seamlessly")
+
+        var gapExpected = 10
+        var gapSynced = false
+        let gapRes = AudioPartialResume.filterResumableSlices([mkSlice(15)], expectedNextFrame: &gapExpected, resumeSynced: &gapSynced)
+        try expect(gapRes.gapDetected && gapRes.accepted.isEmpty, "Forward sequence jump on resume triggers clean restart from 0")
     }
 
     static func checkStorageMergeAndCloudContracts() throws {
@@ -548,6 +576,52 @@ enum ProtocolContractChecks {
         store.upsertDevice(SavedBeanDevice(serialNumber: "", peripheralId: "AAAA-BBBB", bleMac: nil, name: "LocalBean", firmware: nil, accountId: nil, hasBindingKey: false, updatedAt: .now))
         store.upsertDevice(SavedBeanDevice(serialNumber: "3200sn99", peripheralId: "AAAA-BBBB", bleMac: "F4:9D:8A:00:00:01", name: "MergedBean", firmware: "03.66", accountId: nil, hasBindingKey: false, updatedAt: .now))
         try expect(store.devices.count == 1 && store.devices[0].serialNumber == "3200sn99" && store.devices[0].peripheralId == "AAAA-BBBB" && store.devices[0].hasBindingKey, "upsertDevice coalesces cloud SN row and local peripheralId row")
+
+        // Backward-compatible AppPreferences decoding & 500MB LRU + clearSyncedAudioCache safety
+        let legacyPrefsJSON = Data(#"{"sttProvider":"apple","sourceLanguage":"zh-CN","targetLanguage":"en-US","guestLanguage":"en-US","autoPullOnConnect":true,"autoTranscribeAfterPull":true,"autoCloudSync":true,"findMyEnabled":false}"#.utf8)
+        let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: legacyPrefsJSON)
+        try expect(decodedPrefs.autoPushFeishu == true, "Legacy preferences JSON defaults autoPushFeishu to true")
+
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cacheStore = RecordingStore(baseDirectory: cacheDir)
+        let oldURL = cacheStore.recordingsDirectory.appendingPathComponent("old.ogg")
+        let newURL = cacheStore.recordingsDirectory.appendingPathComponent("new.ogg")
+        let pendURL = cacheStore.recordingsDirectory.appendingPathComponent("pending.ogg")
+        try Data(repeating: 0x11, count: 4096).write(to: oldURL)
+        try Data(repeating: 0x22, count: 4096).write(to: newURL)
+        try Data(repeating: 0x33, count: 4096).write(to: pendURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: oldURL.path)
+        let activePartURL = AudioPartialResume.partialURL(in: cacheStore.recordingsDirectory, fileId: 999)
+        try FileManager.default.createDirectory(at: activePartURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x44, count: 320).write(to: activePartURL)
+
+        let rOld = cacheStore.upsert(RecordingItem(title: "Old Synced", localAudioFilename: "old.ogg", audioS3Key: "recordings/old/audio.ogg", syncStatus: .synced, cloudRevision: 1), markPendingSync: false)
+        let rNew = cacheStore.upsert(RecordingItem(title: "New Synced", localAudioFilename: "new.ogg", audioS3Key: "recordings/new/audio.ogg", syncStatus: .synced, cloudRevision: 2), markPendingSync: false)
+        let rPend = cacheStore.upsert(RecordingItem(title: "Pending Upload", localAudioFilename: "pending.ogg", audioS3Key: nil, syncStatus: .pendingUpload), markPendingSync: true)
+        cacheStore.touchCachedAudio(for: rNew)
+
+        // Prune with 9000B budget (3 files = 12,288B -> must evict oldest synced `old.ogg` only, keeping `new.ogg` and unsynced `pending.ogg`)
+        cacheStore.pruneAudioCacheIfNeeded(maxBytes: 9_000)
+        try expect(cacheStore.recording(byId: rOld.id)?.localAudioFilename == nil && !FileManager.default.fileExists(atPath: oldURL.path), "LRU prunes oldest synced audio")
+        try expect(cacheStore.recording(byId: rNew.id)?.localAudioFilename == "new.ogg" && FileManager.default.fileExists(atPath: newURL.path), "LRU retains recently touched synced audio")
+        try expect(cacheStore.recording(byId: rPend.id)?.localAudioFilename == "pending.ogg" && FileManager.default.fileExists(atPath: pendURL.path), "LRU never evicts unsynced upload")
+
+        // Explicit clearSyncedAudioCache frees `new.ogg` while preserving unsynced upload, live recording, and active `.opus.part` breakpoint
+        let liveURL = cacheStore.recordingsDirectory.appendingPathComponent("live_active.opus")
+        try Data(repeating: 0x55, count: 1024).write(to: liveURL)
+        try expect(cacheStore.clearableAudioCacheBytes(excludingFilenames: ["live_active.opus"]) == 4096, "clearableAudioCacheBytes counts only synced clearable audio")
+        let freed = cacheStore.clearSyncedAudioCache(excludingFilenames: ["live_active.opus"])
+        try expect(freed >= 4096 && cacheStore.recording(byId: rNew.id)?.localAudioFilename == nil, "clearSyncedAudioCache frees remaining synced cache")
+        try expect(FileManager.default.fileExists(atPath: pendURL.path), "clearSyncedAudioCache never deletes unsynced recording")
+        try expect(FileManager.default.fileExists(atPath: liveURL.path), "clearSyncedAudioCache never deletes active live recording")
+        try expect(FileManager.default.fileExists(atPath: activePartURL.path), "clearSyncedAudioCache preserves active transfer breakpoint")
+
+        // Cloud-only deleted Bean files stay excluded from auto-sync until explicitly cleared
+        cacheStore.markBeanFileCloudDeleted(deviceSn: "3200SN99", fileId: 12345)
+        try expect(cacheStore.isBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345), "Cloud-only delete suppresses auto-resurrection")
+        cacheStore.clearBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345)
+        try expect(!cacheStore.isBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345), "Manual sync or hardware delete clears cloud-deleted marker")
     }
 
     static func checkIntelligenceEngineContracts() throws {

@@ -6,23 +6,27 @@ struct LibraryView: View {
     @Binding var searchText: String
     let embeddedInSplit: Bool
 
-    @State private var pendingDeleteId: String?
+    @State private var pendingDeleteCloudId: String?
+    @State private var pendingDeleteFullId: String?
+    @State private var pendingDeleteBeanFileId: UInt32?
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.displayScale) private var scale
 
+    private var filteredBeanFiles: [OfflineFileEntry] {
+        guard filter == .all || filter == .onBean else { return [] }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = workspace.unpulledDeviceFiles
+        guard !query.isEmpty else { return list }
+        return list.filter { entry in
+            entry.defaultTitle.localizedCaseInsensitiveContains(query)
+                || "\(entry.fileId)".localizedCaseInsensitiveContains(query)
+        }
+    }
+
     private var filteredRecordings: [RecordingItem] {
+        guard filter == .all || filter == .inCloud else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return workspace.store.recordings.filter { rec in
-            let passFilter: Bool = {
-                switch filter {
-                case .all: true
-                case .bean: rec.source == .d3200
-                case .feishu: rec.source == .feishuMinutes
-                case .pendingSync: rec.syncStatus != .synced
-                case .highlighted: rec.hasHighlights
-                }
-            }()
-            guard passFilter else { return false }
             guard !query.isEmpty else { return true }
             return rec.title.localizedCaseInsensitiveContains(query)
                 || rec.displayTranscriptText.localizedCaseInsensitiveContains(query)
@@ -34,6 +38,10 @@ struct LibraryView: View {
         }
     }
 
+    private var totalFilteredCount: Int {
+        filteredBeanFiles.count + filteredRecordings.count
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if embeddedInSplit {
@@ -41,12 +49,11 @@ struct LibraryView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 11) {
                     if !embeddedInSplit {
-                        iosTopBar
                         beanHeroCard
                         searchFieldBar
-                        filterPillsBar
+                        filterTabsBar
                     }
 
                     if workspace.ble.isConnected && !workspace.unpulledDeviceFiles.isEmpty {
@@ -56,17 +63,20 @@ struct LibraryView: View {
                         SoftApProgressCard(workspace: workspace)
                     }
 
-                    if filteredRecordings.isEmpty {
+                    if filteredBeanFiles.isEmpty && filteredRecordings.isEmpty {
                         emptyLibraryState
                     } else {
+                        ForEach(filteredBeanFiles) { entry in
+                            beanOnlyRow(entry)
+                        }
                         ForEach(filteredRecordings) { item in
                             recordingRow(item)
                         }
                     }
                 }
                 .padding(.horizontal, embeddedInSplit ? 12 : 16)
-                .padding(.top, embeddedInSplit ? 10 : 6)
-                .padding(.bottom, 24)
+                .padding(.top, embeddedInSplit ? 10 : 8)
+                .padding(.bottom, embeddedInSplit ? 24 : 32)
             }
             .refreshable {
                 if workspace.ble.isConnected {
@@ -76,7 +86,30 @@ struct LibraryView: View {
             }
         }
         #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("录音库")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if workspace.syncEngine.isSyncing || workspace.isSyncingFeishu {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Menu {
+                    Button("扫描连接录音豆", systemImage: "dot.radiowaves.left.and.right") {
+                        workspace.isShowingScanner = true
+                    }
+                    Button("同步飞书妙记", systemImage: "sparkles.rectangle.stack") {
+                        Task { @MainActor in await workspace.syncFeishuMinutes() }
+                    }
+                    Button("同步 Railway 云端", systemImage: "arrow.triangle.2.circlepath") {
+                        Task { @MainActor in await workspace.syncEngine.syncNow() }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("快捷操作")
+            }
+        }
         #endif
         .background(Palette.app.ignoresSafeArea())
     }
@@ -89,7 +122,7 @@ struct LibraryView: View {
                 Text(filter.rawValue)
                     .font(Typo.sectionTitle)
                     .foregroundStyle(Palette.ink)
-                Text("\(filteredRecordings.count)")
+                Text("\(totalFilteredCount)")
                     .font(Typo.badgeStrong.monospacedDigit())
                     .foregroundStyle(Palette.inkTertiary)
                     .padding(.horizontal, 8)
@@ -137,44 +170,6 @@ struct LibraryView: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(Palette.hairline).frame(height: 1)
         }
-    }
-
-    private var iosTopBar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text("录音库")
-                .font(Typo.pageTitle)
-                .foregroundStyle(Palette.ink)
-            Spacer()
-            if workspace.syncEngine.isSyncing || workspace.isSyncingFeishu {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Menu {
-                Button("扫描连接录音豆", systemImage: "dot.radiowaves.left.and.right") {
-                    workspace.isShowingScanner = true
-                }
-                Button("同步飞书妙记", systemImage: "sparkles.rectangle.stack") {
-                    Task { @MainActor in await workspace.syncFeishuMinutes() }
-                }
-                Button("同步 Railway 云端", systemImage: "arrow.triangle.2.circlepath") {
-                    Task { @MainActor in await workspace.syncEngine.syncNow() }
-                }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Palette.ink)
-                    .frame(width: 40, height: 40)
-                    .background(Palette.surface, in: Circle())
-                    .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .frame(width: 40, height: 40)
-            .accessibilityLabel("快捷操作")
-        }
-        .padding(.top, 4)
-        .padding(.bottom, 2)
     }
 
     private var searchFieldBar: some View {
@@ -243,15 +238,23 @@ struct LibraryView: View {
                     }
                 }
                 Spacer(minLength: 6)
-                BeanButton(
-                    title: (workspace.ble.isConnected || workspace.isSoftApSessionActive) ? "硬件" : "连接",
-                    variant: (workspace.ble.isConnected || workspace.isSoftApSessionActive) ? .secondary : .primary,
-                    size: .compact
-                ) {
-                    if workspace.ble.isConnected || workspace.isSoftApSessionActive {
-                        workspace.selectedTab = .device
+                HStack(spacing: 6) {
+                    if workspace.ble.isConnected {
+                        BeanButton(title: "断开", variant: .subtle, size: .compact) {
+                            workspace.disconnectFromUser()
+                        }
                     } else {
-                        workspace.isShowingScanner = true
+                        BeanButton(
+                            title: workspace.isSoftApSessionActive ? "硬件" : "连接",
+                            variant: workspace.isSoftApSessionActive ? .secondary : .primary,
+                            size: .compact
+                        ) {
+                            if workspace.isSoftApSessionActive {
+                                workspace.selectedTab = .device
+                            } else {
+                                workspace.isShowingScanner = true
+                            }
+                        }
                     }
                 }
             }
@@ -281,68 +284,145 @@ struct LibraryView: View {
 
     private var unpulledBanner: some View {
         let count = workspace.unpulledDeviceFiles.count
-        return HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 21))
-                .foregroundStyle(Palette.accentText)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("录音豆有 \(count) 条新录音待导出")
-                    .font(Typo.cardTitle)
-                Text(count >= 2 ? "推荐使用 Wi-Fi 快传批量导出" : "可通过蓝牙直接拉取并自动转写")
-                    .font(Typo.sublabel)
-                    .foregroundStyle(Palette.inkSecondary)
-            }
-            Spacer(minLength: 8)
-            if count == 1, let single = workspace.unpulledDeviceFiles.first {
-                BeanButton(title: "蓝牙拉取", variant: .primary, size: .compact) {
-                    Task { @MainActor in await workspace.pullSingleDeviceFile(single) }
+        let syncing = workspace.isSyncingAnyBeanFile
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                unpulledBannerSummary(count: count, syncing: syncing)
+                Spacer(minLength: 8)
+                BeanButton(title: "改用 Wi-Fi 快传", systemImage: "wifi", variant: .primary, size: .compact) {
+                    Task { @MainActor in await workspace.switchRemainingToWifiFastTransfer() }
                 }
-            } else {
-                BeanButton(title: "Wi-Fi 快传", variant: .primary, size: .compact) {
-                    Task { @MainActor in await workspace.openBatchSoftAp() }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                unpulledBannerSummary(count: count, syncing: syncing)
+                BeanButton(title: "剩余改为 Wi-Fi 快传", systemImage: "wifi", variant: .primary, size: .compact, fullWidth: true) {
+                    Task { @MainActor in await workspace.switchRemainingToWifiFastTransfer() }
                 }
             }
         }
         .padding(14)
-        .cardSurface(radius: 13)
+        .cardSurface(radius: 14)
     }
 
-    /// Filter chips sized with legible `.subheadline` (14–15pt) typography and crisp hairline rings.
-    private var filterPillsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(LibraryFilter.allCases) { item in
-                    let active = filter == item
-                    Button {
-                        withAnimation(reduced ? nil : BeanMotion.press) {
-                            filter = item
+    private func unpulledBannerSummary(count: Int, syncing: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: syncing ? "arrow.triangle.2.circlepath.circle.fill" : "dot.radiowaves.left.and.right")
+                .font(.system(size: 20))
+                .foregroundStyle(Palette.accentText)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(syncing ? "蓝牙自动同步中（剩余 \(count) 条）" : "录音豆有 \(count) 条录音待同步上云")
+                    .font(Typo.cardTitle)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("大文件可随时切换 Wi-Fi 快传，中断后自动保留断点续传")
+                    .font(Typo.sublabel)
+                    .foregroundStyle(Palette.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var filterTabsBar: some View {
+        BeanSegmentedTabs(
+            selection: $filter,
+            segments: [
+                .init(value: .all, title: "全部", count: workspace.unpulledDeviceFiles.count + workspace.store.recordings.count),
+                .init(value: .onBean, title: "仅在录音豆", count: workspace.unpulledDeviceFiles.count),
+                .init(value: .inCloud, title: "已上云", count: workspace.store.recordings.count),
+            ],
+            expandEqually: true
+        )
+    }
+
+    private func beanOnlyRow(_ entry: OfflineFileEntry) -> some View {
+        let state = workspace.fileSyncState(for: entry)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(entry.defaultTitle)
+                    .font(Typo.cardTitle)
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(RecordingItem.formatTimestamp(ms: entry.durationMs))
+                    .font(Typo.sublabel.monospacedDigit())
+                    .foregroundStyle(Palette.inkSecondary)
+            }
+
+            switch state {
+            case .transferring(let progress, let received, let expected):
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: progress)
+                        .tint(Palette.accent)
+                    HStack(spacing: 8) {
+                        Text("正在同步上云 \(Int((progress * 100).rounded()))%（\(received / 1024) / \(max(1, expected / 1024)) KB）")
+                            .font(Typo.badge.monospacedDigit())
+                            .foregroundStyle(Palette.accentText)
+                        Spacer()
+                        BeanButton(title: "中止", variant: .danger, size: .compact) {
+                            workspace.pauseOrAbortFileSync(entry.fileId)
                         }
-                    } label: {
-                        HStack(spacing: 5.5) {
-                            if item == .highlighted {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                            }
-                            Text(item.rawValue)
-                                .font(active ? Typo.controlStrong : Typo.control)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(active ? Palette.onInk : Palette.inkSecondary)
-                        .padding(.horizontal, 15)
-                        .frame(height: 38)
-                        .background(active ? Palette.ink : Palette.surface, in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(active ? Color.clear : Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale))
-                        )
                     }
-                    .buttonStyle(TactilePressStyle())
+                }
+            case .queued(let position):
+                HStack(spacing: 8) {
+                    StatusBadge(text: "排队同步 #\(position)", tone: Palette.accentText, dot: true)
+                    Text(entry.sizeLabel)
+                        .font(Typo.badge.monospacedDigit())
+                        .foregroundStyle(Palette.inkTertiary)
+                    Spacer()
+                    BeanButton(title: "中止", variant: .subtle, size: .compact) {
+                        workspace.pauseOrAbortFileSync(entry.fileId)
+                    }
+                }
+            case .paused(let received, let expected):
+                let pct = expected > 0 ? Int((Double(received) / Double(expected) * 100).rounded()) : 0
+                HStack(spacing: 8) {
+                    StatusBadge(text: "已暂停 · 断点 \(pct)%", tone: Palette.warning, dot: true)
+                    Text(entry.sizeLabel)
+                        .font(Typo.badge.monospacedDigit())
+                        .foregroundStyle(Palette.inkTertiary)
+                    Spacer()
+                    BeanButton(title: "续传", systemImage: "play.fill", variant: .secondary, size: .compact) {
+                        workspace.enqueueBleSync(entry)
+                    }
+                }
+            default:
+                HStack(spacing: 8) {
+                    StatusBadge(text: "仅在录音豆", tone: Palette.warning, dot: true)
+                    Text("\(entry.sizeLabel) · ID \(entry.fileId)")
+                        .font(Typo.badge.monospacedDigit())
+                        .foregroundStyle(Palette.inkTertiary)
+                        .lineLimit(1)
+                    Spacer()
+                    BeanButton(title: "同步上云", variant: .secondary, size: .compact) {
+                        workspace.enqueueBleSync(entry)
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 2)
         }
-        .padding(.horizontal, -16)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 14)
+        .contextMenu {
+            Button("蓝牙同步上云", systemImage: "icloud.and.arrow.up") {
+                workspace.enqueueBleSync(entry)
+            }
+            Button("改用 Wi-Fi 快传", systemImage: "wifi") {
+                Task { @MainActor in await workspace.switchRemainingToWifiFastTransfer() }
+            }
+            Divider()
+            Button("从录音豆删除", systemImage: "trash", role: .destructive) {
+                pendingDeleteBeanFileId = entry.fileId
+            }
+        }
+        .confirmAction(
+            "从录音豆删除「\(entry.defaultTitle)」？",
+            isPresented: $pendingDeleteBeanFileId.presenting(entry.fileId),
+            message: "该录音尚未同步到云端，从录音豆机身删除后将无法恢复。",
+            confirm: "从录音豆删除",
+            destructive: true
+        ) {
+            Task { @MainActor in await workspace.deleteDeviceFile(entry.fileId) }
+        }
     }
 
     private var emptyLibraryState: some View {
@@ -371,15 +451,22 @@ struct LibraryView: View {
 
     private func recordingRow(_ item: RecordingItem) -> some View {
         let isSelected = workspace.selectedRecordingId == item.id
-        let isTranscribing = workspace.isTranscribingIds.contains(item.id) || workspace.mossQueue.jobsByRecordingId[item.id] != nil
+        let isFeishuProcessing = workspace.syncEngine.isAwaitingFeishuArtifacts(item) && !item.hasTranscript
+        let isTranscribing = workspace.isTranscribingIds.contains(item.id)
+            || workspace.mossQueue.jobsByRecordingId[item.id] != nil
+            || isFeishuProcessing
         let previewText: String = {
+            if isFeishuProcessing {
+                return "已推至飞书妙记，正在后台生成说话人逐字稿与 AI 纪要…"
+            }
             if isTranscribing {
                 return workspace.mossQueue.jobsByRecordingId[item.id]?.stage ?? "正在转写并提炼结构化纪要…"
             }
             if let summary = item.aiDigest?.summary, !summary.isEmpty { return summary }
             if !item.transcriptText.isEmpty { return item.displayTranscriptText.replacingOccurrences(of: "\n", with: " ") }
-            return item.localAudioFilename != nil ? "音频已就绪 · 点击播放或转写文字" : "云端记录 · 点击在线回放与查看"
+            return "云端录音已就绪 · 点击播放与查看纪要"
         }()
+        let canDeleteFromBean = workspace.isRecordingDeletableFromBean(item)
 
         return Button {
             workspace.selectedRecordingId = item.id
@@ -476,18 +563,37 @@ struct LibraryView: View {
                 }
             }
             Divider()
-            Button("删除记录", systemImage: "trash", role: .destructive) {
-                pendingDeleteId = item.id
+            Button("删除云端记录", systemImage: "trash", role: .destructive) {
+                pendingDeleteCloudId = item.id
+            }
+            if item.deviceFileId != nil {
+                Button(
+                    canDeleteFromBean ? "彻底删除（云端 + 录音豆）" : "彻底删除（需连接录音豆）",
+                    systemImage: "trash.slash",
+                    role: .destructive
+                ) {
+                    pendingDeleteFullId = item.id
+                }
+                .disabled(!canDeleteFromBean)
             }
         }
         .confirmAction(
-            "删除「\(item.title)」？",
-            isPresented: $pendingDeleteId.presenting(item.id),
-            message: "将移除本地音频及云端同步记录，录音豆机身原文件不受影响。",
-            confirm: "删除",
+            "删除云端记录「\(item.title)」？",
+            isPresented: $pendingDeleteCloudId.presenting(item.id),
+            message: "将移除云端录音及多端同步记录，录音豆机身原文件不受影响。",
+            confirm: "删除云端记录",
             destructive: true
         ) {
-            workspace.deleteRecording(id: item.id)
+            Task { @MainActor in await workspace.deleteRecording(id: item.id, alsoDeleteFromBean: false) }
+        }
+        .confirmAction(
+            "彻底删除「\(item.title)」？",
+            isPresented: $pendingDeleteFullId.presenting(item.id),
+            message: "将同时删除云端记录与录音豆机身存储的原始录音文件，操作不可恢复。",
+            confirm: "彻底删除",
+            destructive: true
+        ) {
+            Task { @MainActor in await workspace.deleteRecording(id: item.id, alsoDeleteFromBean: true) }
         }
     }
 

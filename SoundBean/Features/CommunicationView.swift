@@ -35,34 +35,29 @@ struct CommunicationView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 12) {
-                        #if os(iOS)
-                        HStack {
-                            Text("双语同传")
-                                .font(Typo.pageTitle)
-                                .foregroundStyle(Palette.ink)
-                            Spacer()
-                            StatusBadge(
-                                text: workspace.ble.isConnected ? "录音豆收音" : "本机麦克风",
-                                tone: workspace.ble.isConnected ? Palette.success : Palette.inkSecondary,
-                                dot: true
-                            )
-                        }
-                        .padding(.top, 4)
-                        #endif
-
                         guestPanel(flipped: guestFlipped, showFlipControl: true)
                         compactLanguageBar
                         hostPanel
                         primaryListenButton(fullWidth: true)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .padding(.bottom, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
                 }
             }
         }
         #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("双语同传")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                StatusBadge(
+                    text: workspace.ble.isConnected ? "录音豆收音" : "本机麦克风",
+                    tone: workspace.ble.isConnected ? Palette.success : Palette.inkSecondary,
+                    dot: true
+                )
+            }
+        }
         #endif
     }
 

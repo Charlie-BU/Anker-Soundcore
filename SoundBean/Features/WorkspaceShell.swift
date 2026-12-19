@@ -2,20 +2,16 @@ import SwiftUI
 
 enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case bean = "录音豆"
-    case feishu = "飞书妙记"
-    case highlighted = "重点星标"
-    case pendingSync = "待同步"
+    case onBean = "仅在录音豆"
+    case inCloud = "已上云"
 
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .all: "tray.full"
-        case .bean: "waveform.circle"
-        case .feishu: "sparkles.rectangle.stack"
-        case .highlighted: "star"
-        case .pendingSync: "arrow.triangle.2.circlepath"
+        case .onBean: "dot.radiowaves.left.and.right"
+        case .inCloud: "icloud"
         }
     }
 }
@@ -232,52 +228,72 @@ struct WorkspaceShell: View {
     }
 
     private var macSidebarDeviceCard: some View {
-        Button {
-            if workspace.ble.isConnected || workspace.isSoftApSessionActive {
-                workspace.selectedTab = .device
-            } else {
-                workspace.isShowingScanner = true
-            }
-        } label: {
-            HStack(spacing: 11) {
-                BeanGlyph(state: workspace.glyphState, size: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(macSidebarDeviceTitle)
-                        .font(Typo.controlStrong)
-                        .foregroundStyle(Palette.ink)
-                        .lineLimit(1)
-                    if workspace.ble.isConnected {
-                        Text("豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)")
+        HStack(spacing: 10) {
+            Button {
+                if workspace.ble.isConnected || workspace.isSoftApSessionActive {
+                    workspace.selectedTab = .device
+                } else {
+                    workspace.isShowingScanner = true
+                }
+            } label: {
+                HStack(spacing: 11) {
+                    BeanGlyph(state: workspace.glyphState, size: 40)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(macSidebarDeviceTitle)
+                            .font(Typo.controlStrong)
+                            .foregroundStyle(Palette.ink)
+                            .lineLimit(1)
+                        if workspace.ble.isConnected {
+                            Text(
+                                workspace.isSyncingAnyBeanFile
+                                    ? "队列同步中 · 剩余 \(workspace.unpulledDeviceFiles.count) 条"
+                                    : "豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)"
+                            )
                             .font(Typo.badge.monospacedDigit())
-                            .foregroundStyle(Palette.inkSecondary)
+                            .foregroundStyle(workspace.isSyncingAnyBeanFile ? Palette.accentText : Palette.inkSecondary)
                             .lineLimit(1)
-                    } else if workspace.isSoftApSessionActive {
-                        Text("蓝牙暂挂 · 完成后自动恢复")
-                            .font(Typo.badge)
-                            .foregroundStyle(Palette.accentText)
-                            .lineLimit(1)
-                    } else if workspace.isAutoReconnecting || workspace.ble.isConnecting {
-                        Text("正在自动恢复蓝牙连接…")
-                            .font(Typo.badge)
-                            .foregroundStyle(Palette.inkSecondary)
-                            .lineLimit(1)
-                    } else {
-                        Text("点击扫描连接蓝牙")
-                            .font(Typo.badge)
-                            .foregroundStyle(Palette.accentText)
-                            .lineLimit(1)
+                        } else if workspace.isSoftApSessionActive {
+                            Text("蓝牙暂挂 · 完成后自动恢复")
+                                .font(Typo.badge)
+                                .foregroundStyle(Palette.accentText)
+                                .lineLimit(1)
+                        } else if workspace.isAutoReconnecting || workspace.ble.isConnecting {
+                            Text("正在自动恢复蓝牙连接…")
+                                .font(Typo.badge)
+                                .foregroundStyle(Palette.inkSecondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("点击扫描连接蓝牙")
+                                .font(Typo.badge)
+                                .foregroundStyle(Palette.accentText)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if !workspace.ble.isConnected {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.inkTertiary)
                     }
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.inkTertiary)
+                .contentShape(Rectangle())
             }
-            .padding(12)
-            .cardSurface(radius: 13)
-            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .buttonStyle(.plain)
+
+            if workspace.ble.isConnected {
+                CircleIconButton(
+                    symbol: "bolt.slash",
+                    label: "一键断开蓝牙",
+                    diameter: 28,
+                    iconSize: 12,
+                    tint: Palette.inkSecondary
+                ) {
+                    workspace.disconnectFromUser()
+                }
+            }
         }
-        .buttonStyle(TactilePressStyle())
+        .padding(12)
+        .cardSurface(radius: 13)
     }
 
     private var macSidebarDeviceTitle: String {
@@ -384,6 +400,7 @@ struct WorkspaceShell: View {
         .padding(.vertical, 6)
         .glassCapsule(interactive: false)
         .padding(.horizontal, 16)
+        .padding(.top, 8)
         .padding(.bottom, 4)
     }
 
@@ -524,16 +541,13 @@ struct WorkspaceShell: View {
     }
 
     private func count(for filter: LibraryFilter) -> Int {
-        workspace.store.recordings.filter { matches($0, filter: filter) }.count
-    }
-
-    private func matches(_ item: RecordingItem, filter: LibraryFilter) -> Bool {
         switch filter {
-        case .all: true
-        case .bean: item.source == .d3200
-        case .feishu: item.source == .feishuMinutes
-        case .pendingSync: item.syncStatus != .synced
-        case .highlighted: item.hasHighlights
+        case .all:
+            return workspace.unpulledDeviceFiles.count + workspace.store.recordings.count
+        case .onBean:
+            return workspace.unpulledDeviceFiles.count
+        case .inCloud:
+            return workspace.store.recordings.count
         }
     }
 }

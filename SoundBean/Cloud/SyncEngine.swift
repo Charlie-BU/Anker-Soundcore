@@ -84,6 +84,9 @@ final class SyncEngine {
     private let store: RecordingStore
     private var monitor: NWPathMonitor?
     private var offlineGraceTask: Task<Void, Never>?
+    private var feishuPollTask: Task<Void, Never>?
+    /// Recently uploaded D3200 recording IDs awaiting Railway's asynchronous auto-push to assign `feishuMinuteToken`.
+    private var pendingFeishuAutoPushIds: [String: Date] = [:]
     private var syncQueued = false
 
     init(store: RecordingStore) {
@@ -94,6 +97,68 @@ final class SyncEngine {
 
     var isPaired: Bool {
         session?.isValid == true
+    }
+
+    static let feishuArtifactPollWindow: TimeInterval = 2 * 3600
+    static let feishuAutoPushGraceWindow: TimeInterval = 10 * 60
+
+    var hasPendingFeishuArtifacts: Bool {
+        let now = Date.now
+        let hasRecentAutoPush = pendingFeishuAutoPushIds.contains { id, pushedAt in
+            guard now.timeIntervalSince(pushedAt) < Self.feishuAutoPushGraceWindow,
+                  let rec = store.recording(byId: id) else { return false }
+            return !rec.hasTranscript || !rec.hasDigest
+        }
+        if hasRecentAutoPush { return true }
+
+        return store.recordings.contains { rec in
+            guard let tk = rec.feishuMinuteToken, !tk.isEmpty else { return false }
+            guard now.timeIntervalSince(rec.updatedAt) < Self.feishuArtifactPollWindow else { return false }
+            return !rec.hasTranscript || !rec.hasDigest
+        }
+    }
+
+    func isAwaitingFeishuArtifacts(_ rec: RecordingItem) -> Bool {
+        let now = Date.now
+        if let pushedAt = pendingFeishuAutoPushIds[rec.id],
+           now.timeIntervalSince(pushedAt) < Self.feishuAutoPushGraceWindow,
+           (!rec.hasTranscript || !rec.hasDigest) {
+            return true
+        }
+        guard let tk = rec.feishuMinuteToken, !tk.isEmpty else { return false }
+        guard now.timeIntervalSince(rec.updatedAt) < Self.feishuArtifactPollWindow else { return false }
+        return !rec.hasTranscript || !rec.hasDigest
+    }
+
+    private func prunePendingFeishuAutoPushes() {
+        let now = Date.now
+        pendingFeishuAutoPushIds = pendingFeishuAutoPushIds.filter { id, pushedAt in
+            guard now.timeIntervalSince(pushedAt) < Self.feishuAutoPushGraceWindow,
+                  let rec = store.recording(byId: id) else { return false }
+            return rec.feishuMinuteToken == nil && (!rec.hasTranscript || !rec.hasDigest)
+        }
+    }
+
+    /// Quietly polls `/v1/sync` every 15s while any uploaded recording is waiting for Railway's Feishu Minutes pipeline
+    /// to finish pushing and generating speaker-diarized transcription and AI minutes.
+    func startFeishuArtifactPollerIfNeeded() {
+        prunePendingFeishuAutoPushes()
+        guard isPaired && hasPendingFeishuArtifacts else {
+            feishuPollTask?.cancel()
+            feishuPollTask = nil
+            return
+        }
+        guard feishuPollTask == nil else { return }
+        feishuPollTask = Task { @MainActor [weak self] in
+            defer { self?.feishuPollTask = nil }
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled, let self, self.isPaired else { return }
+                self.prunePendingFeishuAutoPushes()
+                guard self.hasPendingFeishuArtifacts else { return }
+                await self.syncNow()
+            }
+        }
     }
 
     func startMonitoring() {
@@ -117,6 +182,8 @@ final class SyncEngine {
     func stopMonitoring() {
         offlineGraceTask?.cancel()
         offlineGraceTask = nil
+        feishuPollTask?.cancel()
+        feishuPollTask = nil
         monitor?.cancel()
         monitor = nil
     }
@@ -197,6 +264,8 @@ final class SyncEngine {
             lastSyncError = nil
             offlineGraceTask?.cancel()
             reachability = .online
+            store.pruneAudioCacheIfNeeded()
+            startFeishuArtifactPollerIfNeeded()
         } catch CloudClientError.unauthorized {
             lastSyncError = CloudClientError.unauthorized.localizedDescription
             reachability = .offline
@@ -352,6 +421,7 @@ final class SyncEngine {
                     "transcriptText": current.transcriptText,
                     "translations": current.translations,
                     "baseRevision": current.cloudRevision,
+                    "autoPushFeishu": store.preferences.autoPushFeishu,
                 ]
                 if let sn = current.deviceSn { upsertBody["deviceSn"] = sn }
                 if let fid = current.deviceFileId { upsertBody["deviceFileId"] = Int(fid) }
@@ -390,6 +460,9 @@ final class SyncEngine {
                 }
                 store.update(canonicalId, markPendingSync: false) { rec in
                     rec.title = saved.title
+                    rec.feishuMinuteToken = saved.feishuMinuteToken ?? rec.feishuMinuteToken
+                    rec.feishuMinuteUrl = saved.feishuMinuteUrl ?? rec.feishuMinuteUrl
+                    rec.feishuNoteId = saved.feishuNoteId ?? rec.feishuNoteId
                     rec.audioS3Key = saved.audioS3Key ?? s3Key
                     rec.audioFormat = saved.audioFormat ?? format
                     rec.highlightsMs = saved.highlightsMs
@@ -401,6 +474,13 @@ final class SyncEngine {
                     rec.cloudRevision = saved.revision
                     rec.syncStatus = .synced
                 }
+                if feishuStatus.connected && store.preferences.autoPushFeishu
+                    && current.source == .d3200
+                    && (saved.audioS3Key ?? s3Key) != nil
+                    && (saved.feishuMinuteToken ?? current.feishuMinuteToken) == nil {
+                    pendingFeishuAutoPushIds[canonicalId] = .now
+                }
+                store.pruneAudioCacheIfNeeded()
             } catch {
                 store.update(item.id, markPendingSync: false) { $0.syncStatus = .failed }
                 throw error
@@ -453,6 +533,10 @@ final class SyncEngine {
 
             for remote in payload.recordings {
                 if remote.deletedAt != nil {
+                    let existing = store.recording(byId: remote.id)
+                    if let fid = remote.deviceFileId ?? existing?.deviceFileId {
+                        store.markBeanFileCloudDeleted(deviceSn: remote.deviceSn ?? existing?.deviceSn, fileId: fid)
+                    }
                     onRemoteDeleted?(remote.id.lowercased())
                     store.delete(id: remote.id, recordRemoteTombstone: false)
                     continue
@@ -502,6 +586,7 @@ final class SyncEngine {
             throw CloudClientError.serverError("找不到录音记录")
         }
         if let local = store.localAudioURL(for: item) {
+            store.touchCachedAudio(for: item)
             return (local, nil)
         }
         guard let activeSession = session, activeSession.isValid else {
@@ -536,6 +621,8 @@ final class SyncEngine {
             try downloaded.write(to: localTarget, options: .atomic)
             _ = try? OpusCodec.ensurePlayableURL(for: localTarget)
             store.update(item.id, markPendingSync: false) { $0.localAudioFilename = filename }
+            store.touchCachedAudio(for: store.recording(byId: item.id) ?? item)
+            store.pruneAudioCacheIfNeeded()
             return (localTarget, nil)
         }
 

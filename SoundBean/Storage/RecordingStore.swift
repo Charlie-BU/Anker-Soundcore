@@ -22,11 +22,10 @@ enum CloudSyncStatus: String, Sendable, Codable, Equatable {
 
     var label: String {
         switch self {
-        case .localOnly: return "仅本地"
-        case .pendingUpload: return "待同步"
-        case .uploading: return "同步中"
+        case .localOnly: return "待上云"
+        case .pendingUpload, .uploading: return "上传云端中"
         case .synced: return "已上云"
-        case .failed: return "同步重试"
+        case .failed: return "云端重试中"
         }
     }
 }
@@ -245,20 +244,89 @@ struct AppPreferences: Sendable, Codable, Equatable {
     var sourceLanguage: String = "zh-CN"
     var targetLanguage: String = "en-US"
     var guestLanguage: String = "en-US"
-    var autoPullOnConnect: Bool = false
+    var autoPullOnConnect: Bool = true
     var autoTranscribeAfterPull: Bool = true
     var autoCloudSync: Bool = true
+    var autoPushFeishu: Bool = true
     var findMyEnabled: Bool = false
+
+    init(
+        sttProvider: String = "apple",
+        sourceLanguage: String = "zh-CN",
+        targetLanguage: String = "en-US",
+        guestLanguage: String = "en-US",
+        autoPullOnConnect: Bool = true,
+        autoTranscribeAfterPull: Bool = true,
+        autoCloudSync: Bool = true,
+        autoPushFeishu: Bool = true,
+        findMyEnabled: Bool = false
+    ) {
+        self.sttProvider = sttProvider
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
+        self.guestLanguage = guestLanguage
+        self.autoPullOnConnect = autoPullOnConnect
+        self.autoTranscribeAfterPull = autoTranscribeAfterPull
+        self.autoCloudSync = autoCloudSync
+        self.autoPushFeishu = autoPushFeishu
+        self.findMyEnabled = findMyEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sttProvider = (try? c.decodeIfPresent(String.self, forKey: .sttProvider)) ?? "apple"
+        self.sourceLanguage = (try? c.decodeIfPresent(String.self, forKey: .sourceLanguage)) ?? "zh-CN"
+        self.targetLanguage = (try? c.decodeIfPresent(String.self, forKey: .targetLanguage)) ?? "en-US"
+        self.guestLanguage = (try? c.decodeIfPresent(String.self, forKey: .guestLanguage)) ?? "en-US"
+        self.autoPullOnConnect = (try? c.decodeIfPresent(Bool.self, forKey: .autoPullOnConnect)) ?? true
+        self.autoTranscribeAfterPull = (try? c.decodeIfPresent(Bool.self, forKey: .autoTranscribeAfterPull)) ?? true
+        self.autoCloudSync = (try? c.decodeIfPresent(Bool.self, forKey: .autoCloudSync)) ?? true
+        self.autoPushFeishu = (try? c.decodeIfPresent(Bool.self, forKey: .autoPushFeishu)) ?? true
+        self.findMyEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .findMyEnabled)) ?? false
+    }
 }
 
 private struct PersistedLibrarySnapshot: Codable {
     var recordings: [RecordingItem] = []
     var deletedRecordingIds: [String] = []
+    var cloudDeletedBeanKeys: [String] = []
     var devices: [SavedBeanDevice] = []
     var lastConnectedPeripheralId: String?
     var lastConnectedSerialNumber: String?
     var lastSyncRevision: Int = 0
     var preferences = AppPreferences()
+
+    init(
+        recordings: [RecordingItem] = [],
+        deletedRecordingIds: [String] = [],
+        cloudDeletedBeanKeys: [String] = [],
+        devices: [SavedBeanDevice] = [],
+        lastConnectedPeripheralId: String? = nil,
+        lastConnectedSerialNumber: String? = nil,
+        lastSyncRevision: Int = 0,
+        preferences: AppPreferences = AppPreferences()
+    ) {
+        self.recordings = recordings
+        self.deletedRecordingIds = deletedRecordingIds
+        self.cloudDeletedBeanKeys = cloudDeletedBeanKeys
+        self.devices = devices
+        self.lastConnectedPeripheralId = lastConnectedPeripheralId
+        self.lastConnectedSerialNumber = lastConnectedSerialNumber
+        self.lastSyncRevision = lastSyncRevision
+        self.preferences = preferences
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.recordings = (try? c.decodeIfPresent([RecordingItem].self, forKey: .recordings)) ?? []
+        self.deletedRecordingIds = (try? c.decodeIfPresent([String].self, forKey: .deletedRecordingIds)) ?? []
+        self.cloudDeletedBeanKeys = (try? c.decodeIfPresent([String].self, forKey: .cloudDeletedBeanKeys)) ?? []
+        self.devices = (try? c.decodeIfPresent([SavedBeanDevice].self, forKey: .devices)) ?? []
+        self.lastConnectedPeripheralId = try? c.decodeIfPresent(String.self, forKey: .lastConnectedPeripheralId)
+        self.lastConnectedSerialNumber = try? c.decodeIfPresent(String.self, forKey: .lastConnectedSerialNumber)
+        self.lastSyncRevision = (try? c.decodeIfPresent(Int.self, forKey: .lastSyncRevision)) ?? 0
+        self.preferences = (try? c.decodeIfPresent(AppPreferences.self, forKey: .preferences)) ?? AppPreferences()
+    }
 }
 
 /// Local-first atomic library store for recordings, paired D3200 devices, preferences, and sync cursors.
@@ -271,6 +339,7 @@ final class RecordingStore {
 
     private(set) var recordings: [RecordingItem] = []
     private(set) var deletedRecordingIds: Set<String> = []
+    private(set) var cloudDeletedBeanKeys: Set<String> = []
     private(set) var devices: [SavedBeanDevice] = []
     var lastConnectedPeripheralId: String? { didSet { save() } }
     var lastConnectedSerialNumber: String? { didSet { save() } }
@@ -298,10 +367,167 @@ final class RecordingStore {
         #endif
     }
 
+    static let defaultAudioCacheLimitBytes: Int64 = 500 * 1024 * 1024
+
     func localAudioURL(for item: RecordingItem) -> URL? {
         guard let filename = item.localAudioFilename, !filename.isEmpty else { return nil }
         let url = recordingsDirectory.appendingPathComponent(filename)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Updates modification date on playback so recently played cloud audio stays warm in the 500 MB LRU cache.
+    func touchCachedAudio(for item: RecordingItem) {
+        guard let url = localAudioURL(for: item) else { return }
+        let now = Date.now
+        let caf = url.deletingPathExtension().appendingPathExtension("caf")
+        for u in [url, caf] where FileManager.default.fileExists(atPath: u.path) {
+            try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: u.path)
+        }
+    }
+
+    private func relatedAudioURLs(for filename: String) -> [URL] {
+        let base = recordingsDirectory.appendingPathComponent(filename)
+        let stem = base.deletingPathExtension()
+        return [
+            base,
+            stem.appendingPathExtension("caf"),
+            stem.appendingPathExtension("opus"),
+            base.appendingPathExtension("wave.json"),
+        ]
+    }
+
+    /// Calculates total disk usage of local audio cache (excluding active `.opus.part` transfer breakpoints).
+    func audioCacheBytes() -> Int64 {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: recordingsDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
+    }
+
+    private func protectedAudioFilenames(excludingFilenames: Set<String>) -> Set<String> {
+        var protectedNames = excludingFilenames
+        for rec in recordings where rec.syncStatus != .synced || rec.audioS3Key == nil {
+            if let filename = rec.localAudioFilename, !filename.isEmpty {
+                for u in relatedAudioURLs(for: filename) {
+                    protectedNames.insert(u.lastPathComponent)
+                }
+            }
+        }
+        return protectedNames
+    }
+
+    /// Disk bytes eligible to be cleared by `clearSyncedAudioCache()` (excludes unsynced uploads and live recording streams).
+    func clearableAudioCacheBytes(excludingFilenames: Set<String> = []) -> Int64 {
+        let protectedNames = protectedAudioFilenames(excludingFilenames: excludingFilenames)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: recordingsDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true,
+                  !protectedNames.contains(url.lastPathComponent) else { continue }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Transparent 500 MB LRU cache eviction: only evicts recordings safely persisted in Railway S3 (`synced` + `audioS3Key != nil`).
+    func pruneAudioCacheIfNeeded(maxBytes: Int64 = defaultAudioCacheLimitBytes) {
+        var total = audioCacheBytes()
+        guard total > maxBytes else { return }
+
+        let candidates: [(id: String, filename: String, accessedAt: Date)] = recordings.compactMap { rec in
+            guard rec.syncStatus == .synced,
+                  rec.audioS3Key != nil,
+                  let filename = rec.localAudioFilename,
+                  let url = localAudioURL(for: rec) else { return nil }
+            let mdate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? rec.updatedAt
+            return (rec.id, filename, mdate)
+        }.sorted { $0.accessedAt < $1.accessedAt }
+
+        var mutated = false
+        for c in candidates where total > maxBytes {
+            var freed: Int64 = 0
+            for u in relatedAudioURLs(for: c.filename) where FileManager.default.fileExists(atPath: u.path) {
+                let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                if (try? FileManager.default.removeItem(at: u)) != nil {
+                    freed += sz
+                }
+            }
+            if let idx = recordings.firstIndex(where: { $0.id == c.id }) {
+                recordings[idx].localAudioFilename = nil
+                mutated = true
+            }
+            total = max(0, total - freed)
+        }
+        if mutated { save() }
+    }
+
+    /// Clears all local cached audio files for cloud-synced recordings (preserving unsynced uploads, live recordings, and active transfer breakpoints).
+    @discardableResult
+    func clearSyncedAudioCache(excludingFilenames: Set<String> = []) -> Int64 {
+        let protectedNames = protectedAudioFilenames(excludingFilenames: excludingFilenames)
+
+        var freed: Int64 = 0
+        if let urls = try? FileManager.default.contentsOfDirectory(
+            at: recordingsDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in urls {
+                guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      vals.isRegularFile == true,
+                      !protectedNames.contains(url.lastPathComponent) else { continue }
+                let sz = Int64(vals.fileSize ?? 0)
+                if (try? FileManager.default.removeItem(at: url)) != nil {
+                    freed += sz
+                }
+            }
+        }
+
+        var mutated = false
+        for idx in recordings.indices where recordings[idx].syncStatus == .synced && recordings[idx].audioS3Key != nil {
+            if recordings[idx].localAudioFilename != nil {
+                recordings[idx].localAudioFilename = nil
+                mutated = true
+            }
+        }
+        if mutated { save() }
+        return freed
+    }
+
+    private static func beanFileKey(deviceSn: String?, fileId: UInt32) -> String {
+        let sn = deviceSn?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return "\(sn):\(fileId)"
+    }
+
+    func markBeanFileCloudDeleted(deviceSn: String?, fileId: UInt32) {
+        cloudDeletedBeanKeys.insert(Self.beanFileKey(deviceSn: deviceSn, fileId: fileId))
+        save()
+    }
+
+    func clearBeanFileCloudDeleted(deviceSn: String?, fileId: UInt32) {
+        let exact = Self.beanFileKey(deviceSn: deviceSn, fileId: fileId)
+        let wildcard = ":\(fileId)"
+        if cloudDeletedBeanKeys.remove(exact) != nil || cloudDeletedBeanKeys.remove(wildcard) != nil {
+            save()
+        }
+    }
+
+    func isBeanFileCloudDeleted(deviceSn: String?, fileId: UInt32) -> Bool {
+        cloudDeletedBeanKeys.contains(Self.beanFileKey(deviceSn: deviceSn, fileId: fileId))
+            || cloudDeletedBeanKeys.contains(":\(fileId)")
     }
 
     func recording(byId id: String) -> RecordingItem? {
@@ -440,11 +666,7 @@ final class RecordingStore {
         if let idx = recordings.firstIndex(where: { $0.id == lower }) {
             let removed = recordings.remove(at: idx)
             if let filename = removed.localAudioFilename {
-                let url = recordingsDirectory.appendingPathComponent(filename)
-                let caf = url.deletingPathExtension().appendingPathExtension("caf")
-                let opus = url.deletingPathExtension().appendingPathExtension("opus")
-                let wave = url.appendingPathExtension("wave.json")
-                for u in [url, caf, opus, wave] {
+                for u in relatedAudioURLs(for: filename) {
                     try? FileManager.default.removeItem(at: u)
                 }
             }
@@ -607,6 +829,7 @@ final class RecordingStore {
         guard let snap = try? decoder.decode(PersistedLibrarySnapshot.self, from: data) else { return }
         self.recordings = snap.recordings.sorted { $0.recordedAt > $1.recordedAt }
         self.deletedRecordingIds = Set(snap.deletedRecordingIds)
+        self.cloudDeletedBeanKeys = Set(snap.cloudDeletedBeanKeys)
         self.devices = snap.devices
         self.lastConnectedPeripheralId = snap.lastConnectedPeripheralId
         self.lastConnectedSerialNumber = snap.lastConnectedSerialNumber
@@ -619,6 +842,7 @@ final class RecordingStore {
         let snap = PersistedLibrarySnapshot(
             recordings: recordings,
             deletedRecordingIds: Array(deletedRecordingIds),
+            cloudDeletedBeanKeys: Array(cloudDeletedBeanKeys),
             devices: devices,
             lastConnectedPeripheralId: lastConnectedPeripheralId,
             lastConnectedSerialNumber: lastConnectedSerialNumber,

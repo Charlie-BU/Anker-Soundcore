@@ -1,10 +1,22 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+
+final class SoundBeanMacAppDelegate: NSObject, NSApplicationDelegate {
+    /// Keep background process & BLE link alive in the menu bar when the user closes the main window (`⌘W` / red button);
+    /// only explicit Quit (`⌘Q`) or tapping "断开" releases the D3200 BLE session.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+#endif
 
 @main
 struct SoundBeanApp: App {
     private static let isUnitTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     @State private var workspace: BeanWorkspace? = SoundBeanApp.isUnitTesting ? nil : BeanWorkspace.shared
     #if os(macOS)
+    @NSApplicationDelegateAdaptor(SoundBeanMacAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     #endif
 
@@ -63,6 +75,18 @@ struct SoundBeanApp: App {
 
                     Button(workspace.isSyncingFeishu ? "飞书妙记同步中…" : "同步飞书妙记") {
                         Task { @MainActor in await workspace.syncFeishuMinutes() }
+                    }
+
+                    if workspace.ble.isConnected {
+                        Button("一键断开录音豆蓝牙") {
+                            workspace.disconnectFromUser()
+                        }
+                    } else if !workspace.isSoftApSessionActive {
+                        Button("连接录音豆") {
+                            NSApplication.shared.activate(ignoringOtherApps: true)
+                            openWindow(id: "main")
+                            workspace.isShowingScanner = true
+                        }
                     }
 
                     Divider()

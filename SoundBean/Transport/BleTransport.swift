@@ -54,6 +54,7 @@ final class BleTransport {
     private(set) var diagnosticLogs: [String] = []
     private(set) var hasOtaCharacteristic = false
     var onDeviceDiscovered: (@MainActor (ScannedBeanDevice) -> Void)?
+    var onRestoredPeripheral: (@MainActor (String, String?) -> Void)?
 
     private var central: CBCentralManager?
     private var proxy: CBDelegateProxy?
@@ -481,7 +482,10 @@ final class BleTransport {
     fileprivate func handleRestoredPeripherals(_ peripherals: [CBPeripheral]) {
         for p in peripherals {
             peripheralsById[p.identifier] = p
-            log("恢复后台 BLE 外设句柄: \(p.identifier.uuidString)")
+            log("恢复后台 BLE 外设句柄: \(p.identifier.uuidString) (state=\(p.state.rawValue))")
+            if p.state == .connected || p.state == .connecting {
+                onRestoredPeripheral?(p.identifier.uuidString, p.name)
+            }
         }
     }
 

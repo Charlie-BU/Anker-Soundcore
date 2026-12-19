@@ -24,6 +24,8 @@ struct SettingsView: View {
     @State private var appleCaps = AppleSpeechCapabilities()
     @State private var isDownloadingAssets = false
     @State private var mossValidationStatus: String?
+    @State private var audioCacheBytes: Int64 = 0
+    @State private var confirmingClearCache = false
 
     @Environment(\.openURL) private var openURL
 
@@ -38,29 +40,25 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                #if os(iOS)
-                Text("连接与设置")
-                    .font(Typo.pageTitle)
-                    .foregroundStyle(Palette.ink)
-                    .padding(.top, 4)
-                #endif
-
                 railwayCloudCard
                 feishuMinutesCard
                 aiProvidersCard
                 automationPreferencesCard
+                storageCacheCard
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
             .padding(.bottom, 36)
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("连接与设置")
+        .navigationBarTitleDisplayMode(.large)
         #endif
         .background(Palette.app.ignoresSafeArea())
         .task {
+            audioCacheBytes = workspace.clearableAudioCacheBytes
             let keys = KeychainStore.loadProviderKeys(appSupportDirectory: workspace.store.baseDirectory)
             sonioxKey = keys.sonioxApiKey
             mossKey = keys.mossApiKey
@@ -585,19 +583,19 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. Automation Workflow Switches
+    // MARK: - 4. Automation Workflow Switches & Local Cache Management
 
     private var automationPreferencesCard: some View {
         SettingsGroupCard(
-            "自动化工作流",
-            subtitle: "连接硬件与导出音频后的自动处理策略",
+            "静默同步与自动化",
+            subtitle: "配置完成后的自动静默上云、飞书妙记并行推送与转写策略",
             systemImage: "bolt.badge.clock"
         ) {
             EmptyView()
         } content: {
             SettingRow(
-                title: "连接蓝牙后自动拉取小型新录音",
-                subtitle: "单文件 ≤ 2.5 MB 时在后台静默通过蓝牙导出"
+                title: "连接录音豆后自动队列同步上云",
+                subtitle: "发现未同步录音自动按序蓝牙传输（支持断点续传与随时切 Wi-Fi 快传）"
             ) {
                 Toggle("", isOn: $workspace.store.preferences.autoPullOnConnect)
                     .labelsHidden()
@@ -607,8 +605,19 @@ struct SettingsView: View {
             Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
 
             SettingRow(
-                title: "录音导出后自动转写并提炼 AI 纪要",
-                subtitle: "完成后自动生成摘要、待办事项与智能标题"
+                title: "上云同时自动推送飞书妙记",
+                subtitle: "自动由 Railway 推送音频至飞书妙记，完成后自动拉回说话人逐字稿与 AI 纪要"
+            ) {
+                Toggle("", isOn: $workspace.store.preferences.autoPushFeishu)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(
+                title: "未连接飞书时自动端侧转写",
+                subtitle: "仅在未连接云端飞书妙记时作为兜底自动调用本机或已配置的语音引擎"
             ) {
                 Toggle("", isOn: $workspace.store.preferences.autoTranscribeAfterPull)
                     .labelsHidden()
@@ -618,12 +627,43 @@ struct SettingsView: View {
             Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
 
             SettingRow(
-                title: "本地变更自动增量同步至 Railway 云端",
-                subtitle: "在 iPhone 与 Mac 之间实时保持录音库与星标一致"
+                title: "自动增量同步至 Railway 云端",
+                subtitle: "在 iPhone 与 Mac 之间静默保持录音库、星标与飞书纪要一致"
             ) {
                 Toggle("", isOn: $workspace.store.preferences.autoCloudSync)
                     .labelsHidden()
                     .toggleStyle(.switch)
+            }
+        }
+    }
+
+    private var storageCacheCard: some View {
+        let formattedSize = ByteCountFormatter.string(fromByteCount: audioCacheBytes, countStyle: .file)
+        return SettingsGroupCard(
+            "存储空间管理",
+            subtitle: "所有录音以 Railway 云端为准，本机仅自动保留最近播放的临时缓存（上限 500 MB）",
+            systemImage: "internaldrive"
+        ) {
+            EmptyView()
+        } content: {
+            SettingRow(
+                title: "清除本地音频缓存",
+                subtitle: "当前占用 \(formattedSize) · 清除后不影响云端数据，播放时自动按需加载"
+            ) {
+                BeanButton(title: "清除缓存", systemImage: "trash", variant: .secondary, size: .compact) {
+                    confirmingClearCache = true
+                }
+                .disabled(audioCacheBytes == 0)
+            }
+            .confirmAction(
+                "清除本地音频缓存？",
+                isPresented: $confirmingClearCache,
+                message: "仅清除已安全同步至云端的本地临时音频缓存，未上传的记录与断点进度不受影响。",
+                confirm: "确认清除",
+                destructive: true
+            ) {
+                _ = workspace.clearAudioCache()
+                audioCacheBytes = workspace.clearableAudioCacheBytes
             }
         }
     }

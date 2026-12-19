@@ -5,6 +5,19 @@ import { timingSafeEqual, createHash, randomBytes, randomUUID } from "node:crypt
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const ALLOWED_AUDIO_EXTS = new Set(["ogg", "opus", "m4a", "wav", "caf"]);
+export const FEISHU_SIMPLE_UPLOAD_LIMIT = 20 * 1024 * 1024;
+export const FEISHU_MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+
+export function isDefaultRecordingTitle(title: string): boolean {
+  const t = title.trim();
+  if (!t) return true;
+  return (
+    /^20\d{2}-\d{2}-\d{2}(\s+\d{2}:\d{2}(:\d{2})?)?$/.test(t) ||
+    /^实时录音(\s+\d{2}:\d{2})?$/.test(t) ||
+    /^录音\s+\d+$/.test(t) ||
+    /^飞书妙记\s+[A-Za-z0-9_-]+$/.test(t)
+  );
+}
 
 export function escapeHtml(input: string): string {
   return input
@@ -930,7 +943,18 @@ app.put("/v1/recordings/:id", async (c) => {
   const sql = await getDb();
   try {
     const row = await upsertRecording(sql, id, body);
-    return c.json({ ok: true, recording: formatRecordingRow(row) });
+    const formatted = formatRecordingRow(row);
+    // Parallel silent pipeline: when a D3200 audio file lands in Railway S3, automatically push to Feishu Minutes
+    // and start background polling for speaker-diarized transcript + AI minutes (without blocking the PUT response).
+    if (
+      body.autoPushFeishu !== false &&
+      formatted.source === "d3200" &&
+      formatted.audioS3Key &&
+      !formatted.feishuMinuteToken
+    ) {
+      triggerAutoPushToFeishuIfConnected(formatted.id);
+    }
+    return c.json({ ok: true, recording: formatted });
   } catch (err: any) {
     if (err?.statusCode === 400) {
       return c.json({ ok: false, error: err.message }, 400);
@@ -944,13 +968,17 @@ app.delete("/v1/recordings/:id", async (c) => {
   if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
   const sql = await getDb();
   const rows = await sql`
-    UPDATE recordings
+    WITH prev AS (
+      SELECT id, audio_s3_key FROM recordings WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE
+    )
+    UPDATE recordings r
     SET deleted_at = now(),
         audio_s3_key = NULL,
         revision = nextval('sync_revision_seq'),
         updated_at = now()
-    WHERE id = ${id} AND deleted_at IS NULL
-    RETURNING audio_s3_key
+    FROM prev
+    WHERE r.id = prev.id
+    RETURNING prev.audio_s3_key
   `;
   const s3Key = rows[0]?.audio_s3_key;
   if (s3Key) {
@@ -1119,7 +1147,8 @@ app.delete("/v1/feishu", async (c) => {
 async function fetchAndIngestOneMinute(
   sql: InstanceType<typeof Bun.SQL>,
   token: string,
-  minuteToken: string
+  minuteToken: string,
+  targetRecordingId?: string
 ) {
   const metaResp = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(minuteToken)}`, token);
   const minute = metaResp?.minute ?? metaResp ?? {};
@@ -1165,18 +1194,57 @@ async function fetchAndIngestOneMinute(
         }
       : null;
 
-  const row = await upsertRecording(sql, randomUUID(), {
-    source: "feishu_minutes",
+  const existingCheck = targetRecordingId
+    ? await sql`SELECT * FROM recordings WHERE id = ${targetRecordingId} AND deleted_at IS NULL LIMIT 1`
+    : await sql`SELECT * FROM recordings WHERE feishu_minute_token = ${minuteToken} AND deleted_at IS NULL LIMIT 1`;
+
+  const existingRow = existingCheck[0];
+  // Never resurrect a recording that was deleted while Feishu artifact polling was in flight.
+  if (targetRecordingId && !existingRow) {
+    return null;
+  }
+
+  const feishuTitle = typeof minute.title === "string" && minute.title.trim() ? minute.title.trim() : "";
+  const resolvedTitle =
+    existingRow && !isDefaultRecordingTitle(String(existingRow.title || ""))
+      ? String(existingRow.title)
+      : (feishuTitle || (existingRow ? String(existingRow.title) : `飞书妙记 ${minuteToken.slice(-6)}`));
+
+  // Skip empty no-op updates during background polling so `updated_at` and `sync_revision_seq` do not churn forever.
+  if (existingRow) {
+    const prevTranscript = String(existingRow.transcript_text || "").trim();
+    const prevDigest = parseJsonCol<Record<string, unknown> | null>(existingRow.ai_digest, null);
+    const prevTitle = String(existingRow.title || "");
+    const digestSig = (d: Record<string, unknown> | null) =>
+      d
+        ? JSON.stringify({
+            provider: d.provider ?? null,
+            summary: d.summary ?? "",
+            todos: Array.isArray(d.todos) ? d.todos : [],
+            chapters: Array.isArray(d.chapters) ? d.chapters : [],
+            keywords: Array.isArray(d.keywords) ? d.keywords : [],
+          })
+        : null;
+    const hasNewTranscript = parsed.fullText.trim().length > 0 && parsed.fullText.trim() !== prevTranscript;
+    const hasNewDigest = aiDigest !== null && digestSig(aiDigest) !== digestSig(prevDigest);
+    const hasNewTitle = resolvedTitle !== prevTitle;
+    if (!hasNewTranscript && !hasNewDigest && !hasNewTitle) {
+      return formatRecordingRow(existingRow);
+    }
+  }
+
+  const row = await upsertRecording(sql, existingRow ? String(existingRow.id) : (targetRecordingId ?? randomUUID()), {
+    source: existingRow ? String(existingRow.source) : "feishu_minutes",
     feishuMinuteToken: minuteToken,
     feishuMinuteUrl: minute.url || `https://feishu.cn/minutes/${minuteToken}`,
     feishuNoteId: minute.note_id ?? artifacts.note_id ?? null,
-    title: minute.title || `飞书妙记 ${minuteToken.slice(-6)}`,
+    title: resolvedTitle,
     recordedAt: recordedAt.toISOString(),
     durationMs,
     transcriptText: parsed.fullText,
     transcriptSegments: parsed.segments,
     aiDigest,
-    sttProvider: "feishu",
+    sttProvider: parsed.fullText || parsed.segments.length > 0 ? "feishu" : undefined,
   });
   return formatRecordingRow(row);
 }
@@ -1243,7 +1311,7 @@ app.post("/v1/feishu/minutes/sync", async (c) => {
   for (const tk of [...tokenSet].slice(0, 30)) {
     try {
       const rec = await fetchAndIngestOneMinute(sql, auth.token, tk);
-      synced.push(rec);
+      if (rec) synced.push(rec);
     } catch (err: any) {
       if (err?.feishuCode === 2091005) {
         permissionDenied.push(tk);
@@ -1273,59 +1341,225 @@ app.post("/v1/feishu/minutes/:token/apply-permission", async (c) => {
   }
 });
 
-app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
-  const id = c.req.param("id");
-  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
-  const sql = await getDb();
-  const rows = await sql`SELECT * FROM recordings WHERE id = ${id} AND deleted_at IS NULL LIMIT 1`;
-  if (rows.length === 0) return c.json({ ok: false, error: "not_found" }, 404);
-  const rec = rows[0];
-  if (!rec.audio_s3_key) return c.json({ ok: false, error: "audio_not_in_cloud" }, 400);
-  const maxDriveUploadBytes = 20 * 1024 * 1024;
-  if (Number(rec.size_bytes || 0) > maxDriveUploadBytes) {
-    return c.json({ ok: false, error: "audio_exceeds_20mb_upload_all_limit" }, 413);
+/**
+ * Uploads audio bytes to Feishu Drive:
+ * - Resolves the user's root Drive folder token via `/drive/explorer/v2/root_folder/meta` (required for `parent_type: "explorer"`).
+ * - `<= 20 MB`: single-shot `/drive/v1/files/upload_all`
+ * - `> 20 MB` (up to 512 MB): official 3-step chunked upload (`upload_prepare` -> `upload_part` -> `upload_finish`)
+ */
+export async function uploadBytesToFeishuDrive(
+  audioBytes: Uint8Array,
+  fileName: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+  baseUrl: string = FEISHU_BASE,
+  parentNode?: string
+): Promise<string> {
+  const totalBytes = audioBytes.byteLength;
+  if (totalBytes <= 0) {
+    throw new Error("empty_audio_bytes");
+  }
+  if (totalBytes > FEISHU_MAX_UPLOAD_BYTES) {
+    throw Object.assign(new Error("audio_exceeds_512mb_limit"), { statusCode: 413 });
   }
 
-  const s3 = getS3();
-  if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
-
-  let auth: { token: string; userOpenId: string | null };
-  try {
-    auth = await getValidFeishuToken();
-  } catch (err: any) {
-    return c.json({ ok: false, error: err?.message || "feishu_not_connected" }, 400);
-  }
-
-  try {
-    const s3File = s3.file(String(rec.audio_s3_key));
-    const audioBytes = await s3File.arrayBuffer();
-    if (audioBytes.byteLength > maxDriveUploadBytes) {
-      return c.json({ ok: false, error: "audio_exceeds_20mb_upload_all_limit" }, 413);
+  let resolvedParentNode = parentNode?.trim() || "";
+  if (!resolvedParentNode) {
+    const metaRes = await fetchImpl(`${baseUrl}/drive/explorer/v2/root_folder/meta`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const metaJson = (await metaRes.json().catch(() => ({}))) as Record<string, any>;
+    const rootToken = metaJson?.data?.token;
+    if (!metaRes.ok || (metaJson?.code !== undefined && metaJson.code !== 0) || !rootToken) {
+      throw Object.assign(new Error(metaJson?.msg || "feishu_root_folder_lookup_failed"), {
+        feishuCode: metaJson?.code,
+      });
     }
+    resolvedParentNode = String(rootToken);
+  }
+
+  if (totalBytes <= FEISHU_SIMPLE_UPLOAD_LIMIT) {
+    const form = new FormData();
+    form.append("file_name", fileName);
+    form.append("parent_type", "explorer");
+    form.append("parent_node", resolvedParentNode);
+    form.append("size", String(totalBytes));
+    form.append("file", new Blob([audioBytes]), fileName);
+
+    const upRes = await fetchImpl(`${baseUrl}/drive/v1/files/upload_all`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+    const upJson = (await upRes.json().catch(() => ({}))) as Record<string, any>;
+    const fileToken = upJson?.data?.file_token;
+    if (!upRes.ok || (upJson?.code !== undefined && upJson.code !== 0) || !fileToken) {
+      throw Object.assign(new Error(upJson?.msg || "feishu_drive_upload_failed"), {
+        feishuCode: upJson?.code,
+      });
+    }
+    return String(fileToken);
+  }
+
+  // > 20 MB: 3-step Feishu Drive chunked upload (`upload_prepare` -> `upload_part` -> `upload_finish`)
+  const prepRes = await fetchImpl(`${baseUrl}/drive/v1/files/upload_prepare`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      file_name: fileName,
+      parent_type: "explorer",
+      parent_node: resolvedParentNode,
+      size: totalBytes,
+    }),
+  });
+  const prepJson = (await prepRes.json().catch(() => ({}))) as Record<string, any>;
+  const uploadId = prepJson?.data?.upload_id;
+  const blockSize = Number(prepJson?.data?.block_size || 4 * 1024 * 1024);
+  const blockNum = Number(prepJson?.data?.block_num || Math.ceil(totalBytes / blockSize));
+  if (!prepRes.ok || (prepJson?.code !== undefined && prepJson.code !== 0) || !uploadId || blockNum <= 0) {
+    throw Object.assign(new Error(prepJson?.msg || "feishu_upload_prepare_failed"), {
+      feishuCode: prepJson?.code,
+    });
+  }
+
+  for (let seq = 0; seq < blockNum; seq++) {
+    const start = seq * blockSize;
+    const end = Math.min(totalBytes, start + blockSize);
+    const chunk = audioBytes.subarray(start, end);
+    const partForm = new FormData();
+    partForm.append("upload_id", String(uploadId));
+    partForm.append("seq", String(seq));
+    partForm.append("size", String(chunk.byteLength));
+    partForm.append("file", new Blob([chunk]), `${fileName}.part${seq}`);
+
+    const partRes = await fetchImpl(`${baseUrl}/drive/v1/files/upload_part`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: partForm,
+    });
+    const partJson = (await partRes.json().catch(() => ({}))) as Record<string, any>;
+    if (!partRes.ok || (partJson?.code !== undefined && partJson.code !== 0)) {
+      throw Object.assign(new Error(partJson?.msg || `feishu_upload_part_${seq}_failed`), {
+        feishuCode: partJson?.code,
+      });
+    }
+  }
+
+  const finRes = await fetchImpl(`${baseUrl}/drive/v1/files/upload_finish`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      upload_id: String(uploadId),
+      block_num: blockNum,
+    }),
+  });
+  const finJson = (await finRes.json().catch(() => ({}))) as Record<string, any>;
+  const fileToken = finJson?.data?.file_token;
+  if (!finRes.ok || (finJson?.code !== undefined && finJson.code !== 0) || !fileToken) {
+    throw Object.assign(new Error(finJson?.msg || "feishu_upload_finish_failed"), {
+      feishuCode: finJson?.code,
+    });
+  }
+  return String(fileToken);
+}
+
+type PushFeishuResult = {
+  minuteToken: string | null;
+  minuteUrl: string;
+  recording: ReturnType<typeof formatRecordingRow>;
+};
+
+const inFlightFeishuPushes = new Map<string, Promise<PushFeishuResult>>();
+const inFlightFeishuPolls = new Set<string>();
+const queuedAutoPushIds = new Set<string>();
+let autoPushQueueTail: Promise<void> = Promise.resolve();
+
+function scheduleFeishuArtifactPoll(recordingId: string, minuteToken: string) {
+  if (!minuteToken || inFlightFeishuPolls.has(minuteToken)) return;
+  inFlightFeishuPolls.add(minuteToken);
+
+  void (async () => {
+    const delaysMs = [12_000, 15_000, 18_000, 22_000, 25_000, 30_000, 35_000, 40_000, 45_000, 50_000, 60_000, 60_000, 60_000];
+    try {
+      for (const waitMs of delaysMs) {
+        await Bun.sleep(waitMs);
+        const sql = await getDb();
+        const check = await sql`
+          SELECT id, transcript_text, ai_digest, deleted_at
+          FROM recordings WHERE id = ${recordingId} LIMIT 1
+        `;
+        if (check.length === 0 || check[0]?.deleted_at) return;
+        const alreadyHasTranscript = String(check[0]?.transcript_text || "").trim().length > 0;
+        const alreadyHasDigest = check[0]?.ai_digest !== null && check[0]?.ai_digest !== undefined;
+        if (alreadyHasTranscript && alreadyHasDigest) return;
+
+        let auth: { token: string; userOpenId: string | null };
+        try {
+          auth = await getValidFeishuToken();
+        } catch {
+          return;
+        }
+        try {
+          const updated = await fetchAndIngestOneMinute(sql, auth.token, minuteToken, recordingId);
+          if (!updated) return;
+          if (updated.transcriptText.trim().length > 0 && updated.aiDigest) {
+            return;
+          }
+        } catch {}
+      }
+    } finally {
+      inFlightFeishuPolls.delete(minuteToken);
+    }
+  })();
+}
+
+function pushRecordingToFeishuCore(id: string): Promise<PushFeishuResult> {
+  const existing = inFlightFeishuPushes.get(id);
+  if (existing) return existing;
+
+  const task = (async (): Promise<PushFeishuResult> => {
+    const sql = await getDb();
+    const rows = await sql`SELECT * FROM recordings WHERE id = ${id} AND deleted_at IS NULL LIMIT 1`;
+    if (rows.length === 0) throw Object.assign(new Error("not_found"), { statusCode: 404 });
+    const rec = rows[0];
+    if (!rec.audio_s3_key) throw Object.assign(new Error("audio_not_in_cloud"), { statusCode: 400 });
+
+    // Idempotent: if already pushed to Feishu, ensure background poller is running and return immediately.
+    if (rec.feishu_minute_token) {
+      scheduleFeishuArtifactPoll(id, String(rec.feishu_minute_token));
+      return {
+        minuteToken: String(rec.feishu_minute_token),
+        minuteUrl: String(rec.feishu_minute_url || `https://feishu.cn/minutes/${rec.feishu_minute_token}`),
+        recording: formatRecordingRow(rec),
+      };
+    }
+
+    const s3 = getS3();
+    if (!s3) throw Object.assign(new Error("s3_unconfigured"), { statusCode: 503 });
+
+    let auth: { token: string; userOpenId: string | null };
+    try {
+      auth = await getValidFeishuToken();
+    } catch (err: any) {
+      throw Object.assign(new Error(err?.message || "feishu_not_connected"), { statusCode: 400 });
+    }
+
+    const s3File = s3.file(String(rec.audio_s3_key));
+    const audioBuffer = await s3File.arrayBuffer();
+    const audioBytes = new Uint8Array(audioBuffer);
     const ext = ALLOWED_AUDIO_EXTS.has(String(rec.audio_format || "").toLowerCase())
       ? String(rec.audio_format).toLowerCase()
       : "ogg";
     const fileName = `${String(rec.title || "recording").replace(/[\\/:*?"<>|]/g, "_")}.${ext}`;
 
-    // Upload audio file directly to Feishu Drive root explorer (`parent_node: ""`)
-    const form = new FormData();
-    form.append("file_name", fileName);
-    form.append("parent_type", "explorer");
-    form.append("parent_node", "");
-    form.append("size", String(audioBytes.byteLength));
-    form.append("file", new Blob([audioBytes]), fileName);
-
-    const upRes = await fetch(`${FEISHU_BASE}/drive/v1/files/upload_all`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${auth.token}` },
-      body: form,
-    });
-    const upJson = (await upRes.json().catch(() => ({}))) as Record<string, any>;
-    const fileToken = upJson?.data?.file_token;
-    if (!upRes.ok || !fileToken) {
-      return c.json({ ok: false, error: upJson?.msg || "feishu_drive_upload_failed" }, 502);
-    }
-
+    const fileToken = await uploadBytesToFeishuDrive(audioBytes, fileName, auth.token);
     const minData = await feishuFetch("/minutes/v1/minutes/upload", auth.token, {
       method: "POST",
       body: JSON.stringify({ file_token: fileToken }),
@@ -1339,17 +1573,59 @@ app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
         feishu_minute_url = COALESCE(${minuteUrl || null}, feishu_minute_url),
         revision = nextval('sync_revision_seq'),
         updated_at = now()
-      WHERE id = ${id}
+      WHERE id = ${id} AND deleted_at IS NULL
       RETURNING *
     `;
-    return c.json({
-      ok: true,
+    if (updated.length === 0) {
+      throw Object.assign(new Error("not_found"), { statusCode: 404 });
+    }
+    if (minuteToken) {
+      scheduleFeishuArtifactPoll(id, String(minuteToken));
+    }
+    return {
       minuteToken,
       minuteUrl,
       recording: formatRecordingRow(updated[0]),
+    };
+  })().finally(() => {
+    inFlightFeishuPushes.delete(id);
+  });
+
+  inFlightFeishuPushes.set(id, task);
+  return task;
+}
+
+function triggerAutoPushToFeishuIfConnected(recordingId: string) {
+  if (queuedAutoPushIds.has(recordingId) || inFlightFeishuPushes.has(recordingId)) return;
+  queuedAutoPushIds.add(recordingId);
+  // Serialize background auto-pushes 1-at-a-time so batch SoftAP uploads never buffer multiple large audio files in RAM simultaneously.
+  autoPushQueueTail = autoPushQueueTail
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await pushRecordingToFeishuCore(recordingId);
+      } catch (err: any) {
+        if (err?.statusCode !== 400 && err?.statusCode !== 404) {
+          console.warn(`[soundbean-api] auto-push Feishu failed for ${recordingId}:`, err?.message || err);
+        }
+      } finally {
+        queuedAutoPushIds.delete(recordingId);
+      }
     });
+}
+
+app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
+  const id = c.req.param("id");
+  if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
+  try {
+    const result = await pushRecordingToFeishuCore(id);
+    return c.json({ ok: true, ...result });
   } catch (err: any) {
-    return c.json({ ok: false, error: err?.message || "feishu_push_failed", feishuCode: err?.feishuCode }, 502);
+    const status = err?.statusCode || 502;
+    return c.json(
+      { ok: false, error: err?.message || "feishu_push_failed", feishuCode: err?.feishuCode },
+      status
+    );
   }
 });
 
@@ -1362,4 +1638,26 @@ if (import.meta.main) {
     fetch: app.fetch,
   });
   console.log(`[soundbean-api] listening on 0.0.0.0:${port}`);
+
+  // Periodic background sweeper resumes Feishu Minutes artifact polling across container restarts.
+  setInterval(async () => {
+    try {
+      const sql = await getDb();
+      const pending = await sql`
+        SELECT id, feishu_minute_token
+        FROM recordings
+        WHERE feishu_minute_token IS NOT NULL
+          AND (transcript_text = '' OR ai_digest IS NULL)
+          AND deleted_at IS NULL
+          AND updated_at > now() - interval '2 hours'
+        ORDER BY updated_at DESC
+        LIMIT 5
+      `;
+      for (const row of pending) {
+        if (row.id && row.feishu_minute_token) {
+          scheduleFeishuArtifactPoll(String(row.id), String(row.feishu_minute_token));
+        }
+      }
+    } catch {}
+  }, 60_000);
 }

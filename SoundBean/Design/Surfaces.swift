@@ -561,7 +561,7 @@ struct BeanSegmentedTabs<Value: Hashable>: View {
                         }
                     }
                     .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, expandEqually ? 8 : 14)
                     .frame(maxWidth: expandEqually ? .infinity : nil, minHeight: 35)
                     .background {
                         if active {
@@ -659,43 +659,65 @@ struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(Palette.inkSecondary)
-                        .frame(width: 22)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(Typo.cardTitle)
-                        .foregroundStyle(Palette.ink)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(Typo.sublabel)
-                            .foregroundStyle(Palette.inkSecondary)
-                            .lineSpacing(2)
+            VStack(alignment: .leading, spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        headerIcon
+                        Text(title)
+                            .font(Typo.cardTitle)
+                            .foregroundStyle(Palette.ink)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        accessory()
+                            .fixedSize(horizontal: true, vertical: false)
                     }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 9) {
+                            headerIcon
+                            Text(title)
+                                .font(Typo.cardTitle)
+                                .foregroundStyle(Palette.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        accessory()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Spacer(minLength: 8)
-                accessory()
-                    .fixedSize(horizontal: true, vertical: false)
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Typo.sublabel)
+                        .foregroundStyle(Palette.inkSecondary)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 15)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
 
             Rectangle()
                 .fill(Palette.hairline)
                 .frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: 14) {
                 content()
             }
-            .padding(18)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface(radius: 14)
+        .cardSurface(radius: 16)
+    }
+
+    @ViewBuilder
+    private var headerIcon: some View {
+        if let systemImage {
+            Image(systemName: systemImage)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(Palette.inkSecondary)
+                .frame(width: 22)
+        }
     }
 }
 
@@ -705,21 +727,43 @@ struct SettingRow<Control: View>: View {
     @ViewBuilder let control: () -> Control
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(Typo.rowTitle)
-                    .foregroundStyle(Palette.ink)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(Typo.sublabel)
-                        .foregroundStyle(Palette.inkSecondary)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(Typo.rowTitle)
+                        .foregroundStyle(Palette.ink)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(Typo.sublabel)
+                            .foregroundStyle(Palette.inkSecondary)
+                            .lineSpacing(2)
+                            .frame(minWidth: 150, idealWidth: 150, maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                Spacer(minLength: 10)
+                control()
             }
-            Spacer(minLength: 12)
-            control()
+
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(Typo.rowTitle)
+                        .foregroundStyle(Palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(Typo.sublabel)
+                            .foregroundStyle(Palette.inkSecondary)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                control()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
