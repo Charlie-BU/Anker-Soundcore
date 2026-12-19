@@ -20,7 +20,10 @@ targets:
   SoundBean:
     type: application
     platform: iOS
-    sources: [SoundBean]
+    sources:
+      - path: SoundBean
+        excludes:
+          - "Info-*.plist"
     configFiles:
       Debug: Config/Signing.xcconfig
       Release: Config/Signing.xcconfig
@@ -68,7 +71,10 @@ targets:
   SoundBeanMac:
     type: application
     platform: macOS
-    sources: [SoundBean]
+    sources:
+      - path: SoundBean
+        excludes:
+          - "Info-*.plist"
     configFiles:
       Debug: Config/Signing.xcconfig
       Release: Config/Signing.xcconfig

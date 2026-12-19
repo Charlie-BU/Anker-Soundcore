@@ -21,7 +21,6 @@
 		20F2559963A85C62D7852C31 /* CloudPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36D00C379FC4E8763147FF8E /* CloudPairing.swift */; };
 		21083D67D2F6E55BA9A48815 /* SoundBeanApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ADABAA588B8050FFE03B2B5 /* SoundBeanApp.swift */; };
 		225C667726A0123C8A2408E3 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2513FC352F3F15033457895E /* SyncEngine.swift */; };
-		2ADB53AE5DD4DF1A451F2598 /* Info-macOS.plist in Resources */ = {isa = PBXBuildFile; fileRef = 2A6E081C8079239B6BCE1B81 /* Info-macOS.plist */; };
 		32E9BA5673EC5CA0884A6D87 /* Palette.swift in Sources */ = {isa = PBXBuildFile; fileRef = F71B59D0371054D73E94FE2B /* Palette.swift */; };
 		368C558E39826142F7DCA725 /* WorkspaceShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEB278F4F068A7306B3D4332 /* WorkspaceShell.swift */; };
 		40AE3C7B99D192627DBA3C97 /* CloudPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36D00C379FC4E8763147FF8E /* CloudPairing.swift */; };
@@ -46,7 +45,6 @@
 		721FD651F768277A0F71D86C /* BeanMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30AF872440185A786F610791 /* BeanMotion.swift */; };
 		7610326C0D01B3FDAB591004 /* MossDiarizeQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02DC5C4D5621ACA9FE29D7D6 /* MossDiarizeQueue.swift */; };
 		768B176F72EBAD2E32D6A443 /* BleFilePuller.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6B1CA00064E2E06BE202A82 /* BleFilePuller.swift */; };
-		771FA856D1ABA2817667B498 /* Info-iOS.plist in Resources */ = {isa = PBXBuildFile; fileRef = EC3591604E346CE1CCF7EA90 /* Info-iOS.plist */; };
 		796C2F05AECB482A95837DA2 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36C8CEDC1F4626929900DCAF /* KeychainStore.swift */; };
 		7ABFEE5A8B1BF18B1F0FE6D2 /* SoundBeanIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D6A892D53A6E9570FFFD9B5 /* SoundBeanIntents.swift */; };
 		7BA99CB3CF2EE853FF4266AD /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35DE271532D8815F6E5BFA55 /* SettingsView.swift */; };
@@ -114,7 +112,6 @@
 		1DE2663D1B6AA785D25687AC /* DeviceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceModels.swift; sourceTree = "<group>"; };
 		24D27635B110FA87BA2DA0BC /* LocalMinutesEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMinutesEngine.swift; sourceTree = "<group>"; };
 		2513FC352F3F15033457895E /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
-		2A6E081C8079239B6BCE1B81 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "Info-macOS.plist"; sourceTree = "<group>"; };
 		30AF872440185A786F610791 /* BeanMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeanMotion.swift; sourceTree = "<group>"; };
 		35DE271532D8815F6E5BFA55 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		36C8CEDC1F4626929900DCAF /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
@@ -154,7 +151,6 @@
 		DA3DB89AA368F01DF26F2227 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechEngine.swift; sourceTree = "<group>"; };
 		E20D4BEC94F5FB351EB5ACD1 /* WaveformAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformAnalyzer.swift; sourceTree = "<group>"; };
 		E2390A13A30241C48B81508B /* AdvertisementParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvertisementParser.swift; sourceTree = "<group>"; };
-		EC3591604E346CE1CCF7EA90 /* Info-iOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "Info-iOS.plist"; sourceTree = "<group>"; };
 		F71B59D0371054D73E94FE2B /* Palette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Palette.swift; sourceTree = "<group>"; };
 		F7563356D983341F552FF4A3 /* CommunicationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunicationView.swift; sourceTree = "<group>"; };
 		F841EB5E0744EAE987E0E6E5 /* RecordingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingStore.swift; sourceTree = "<group>"; };
@@ -237,8 +233,6 @@
 			isa = PBXGroup;
 			children = (
 				68774A144952ADE0DCA2247E /* Assets.xcassets */,
-				EC3591604E346CE1CCF7EA90 /* Info-iOS.plist */,
-				2A6E081C8079239B6BCE1B81 /* Info-macOS.plist */,
 				6ADABAA588B8050FFE03B2B5 /* SoundBeanApp.swift */,
 				6E5B46F84EAA5062C840B9C9 /* Audio */,
 				EBA8FDBA40B47B55787A5347 /* Cloud */,
@@ -426,7 +420,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				8C2472092AA6ADF167F14169 /* Assets.xcassets in Resources */,
-				771FA856D1ABA2817667B498 /* Info-iOS.plist in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -435,7 +428,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				D05D6E49BA2098D71915C76F /* Assets.xcassets in Resources */,
-				2ADB53AE5DD4DF1A451F2598 /* Info-macOS.plist in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
