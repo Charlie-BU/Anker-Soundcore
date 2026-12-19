@@ -17,7 +17,7 @@ enum AudioPartialResume {
         partialsDirectory(in: recordingsDirectory).appendingPathComponent("\(fileId).highlights.json")
     }
 
-    /// Converts complete saved Opus frame count into D3200 flash transport byte offset (`frames * 166`, matching `1A/07` & `RealtimeBleStream`).
+    /// Converts complete saved Opus frame count into D3200 flash transport byte offset (`frames * 166`, matching `1A/07` & `TransportSliceParser`).
     static func transportOffsetBytes(forFrames frames: Int) -> UInt32 {
         UInt32(clamping: max(0, frames) * OfflineFileEntry.transportBytesPerFrame)
     }

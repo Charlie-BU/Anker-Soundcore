@@ -16,9 +16,9 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// Adaptive root workspace shell:
-/// - **macOS 26**: 2-column `NavigationSplitView` (keeps native `toggleSidebar` pure circle) with an internal master-detail split for Library and full-canvas layouts for Communication, Device, and Settings.
-/// - **iOS 26**: Single-hand `NavigationStack` with cohesive floating Liquid Glass bottom bar.
+/// Adaptive 3-tab root workspace shell (`录音库` / `录音豆` / `设置`):
+/// - **macOS 26**: 2-column `NavigationSplitView` with master-detail Library and full-canvas Device & Settings panels.
+/// - **iOS 26**: Single-hand `NavigationStack` with cohesive 3-tab floating Liquid Glass bottom bar.
 struct WorkspaceShell: View {
     @Bindable var workspace: BeanWorkspace
     @State private var filter: LibraryFilter = .all
@@ -118,14 +118,12 @@ struct WorkspaceShell: View {
                             BlankSlate(
                                 symbol: "waveform",
                                 title: "选择一条录音或飞书妙记",
-                                hint: "支持句子级毫秒回跳、星标重点定位、端侧 AI 结构化纪要与飞书妙记双向同步。"
+                                hint: "支持句子级毫秒回跳、星标重点定位、飞书妙记说话人分离逐字稿与 AI 纪要同步。"
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Palette.app)
                         }
                     }
-                case .communication:
-                    CommunicationView(workspace: workspace)
                 case .device:
                     DevicePanelView(workspace: workspace)
                 case .settings:
@@ -135,34 +133,22 @@ struct WorkspaceShell: View {
             .navigationTitle(macDetailTitle)
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    let capturing = workspace.isCapturingAudio
                     Button {
-                        Task { @MainActor in
-                            if capturing {
-                                await workspace.stopActiveCapture()
-                            } else if workspace.ble.isConnected {
-                                await workspace.startBeanRecording()
-                            } else {
-                                workspace.isShowingScanner = true
-                            }
-                        }
-                    } label: {
-                        Label(
-                            capturing ? "停止收音" : (workspace.ble.isConnected ? "开始录音" : "连接录音豆"),
-                            systemImage: capturing ? "stop.circle.fill" : "record.circle"
-                        )
-                    }
-                    .help(capturing ? "停止当前录音/同传 (⌘R)" : (workspace.ble.isConnected ? "开始录音 (⌘R)" : "扫描连接录音豆 (⌘R)"))
-                    .keyboardShortcut("r", modifiers: [.command])
-
-                    Button {
-                        workspace.markLiveHighlight()
+                        workspace.markPlaybackHighlight()
                     } label: {
                         Label("标记重点", systemImage: "star")
                     }
-                    .help("在当前时间点添加重点星标 (⌘M)")
-                    .disabled(!workspace.isRecordingOnBean && workspace.playback.activeRecordingId == nil)
+                    .help("在当前回放时间点添加重点星标 (⌘M)")
+                    .disabled(workspace.playback.activeRecordingId == nil)
                     .keyboardShortcut("m", modifiers: [.command])
+
+                    Button {
+                        Task { @MainActor in await workspace.syncFeishuMinutes() }
+                    } label: {
+                        Label("同步妙记", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .help("立即拉取飞书妙记列表、逐字稿与音频")
+                    .disabled(workspace.isSyncingFeishu)
 
                     Button {
                         Task { @MainActor in await workspace.syncEngine.syncNow() }
@@ -180,7 +166,6 @@ struct WorkspaceShell: View {
     private var macDetailTitle: String {
         switch workspace.selectedTab {
         case .library: "安克录音豆"
-        case .communication: "双语面对面同传"
         case .device: "录音豆硬件管理"
         case .settings: "连接与偏好设置"
         }
@@ -208,7 +193,7 @@ struct WorkspaceShell: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     macSidebarGroupHeader("工作台")
-                    ForEach([ActiveWorkspaceTab.communication, .device, .settings]) { tab in
+                    ForEach([ActiveWorkspaceTab.device, .settings]) { tab in
                         macSidebarRow(
                             title: tab.title,
                             symbol: tab.symbol,
@@ -245,12 +230,14 @@ struct WorkspaceShell: View {
                             .lineLimit(1)
                         if workspace.ble.isConnected {
                             Text(
-                                workspace.isSyncingAnyBeanFile
-                                    ? "队列同步中 · 剩余 \(workspace.unpulledDeviceFiles.count) 条"
-                                    : "豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)"
+                                workspace.isRecordingOnBean
+                                    ? "机身录音中 · 结束后自动上云"
+                                    : (workspace.isSyncingAnyBeanFile
+                                        ? "队列同步中 · 剩余 \(workspace.unpulledDeviceFiles.count) 条"
+                                        : "豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)")
                             )
                             .font(Typo.badge.monospacedDigit())
-                            .foregroundStyle(workspace.isSyncingAnyBeanFile ? Palette.accentText : Palette.inkSecondary)
+                            .foregroundStyle(workspace.isRecordingOnBean ? Palette.recording : (workspace.isSyncingAnyBeanFile ? Palette.accentText : Palette.inkSecondary))
                             .lineLimit(1)
                         } else if workspace.isSoftApSessionActive {
                             Text("蓝牙暂挂 · 完成后自动恢复")
@@ -354,7 +341,7 @@ struct WorkspaceShell: View {
     }
     #endif
 
-    // MARK: - iOS 26 Single-Hand Stack + Cohesive Floating Liquid Glass Dock
+    // MARK: - iOS 26 Single-Hand Stack + Cohesive 3-Tab Floating Liquid Glass Dock
 
     #if os(iOS)
     private var iosMobileShell: some View {
@@ -368,8 +355,6 @@ struct WorkspaceShell: View {
                         searchText: $searchText,
                         embeddedInSplit: false
                     )
-                case .communication:
-                    CommunicationView(workspace: workspace)
                 case .device:
                     DevicePanelView(workspace: workspace)
                 case .settings:
@@ -386,74 +371,17 @@ struct WorkspaceShell: View {
     }
 
     private var iosFloatingGlassDock: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             iosDockTabItem(.library)
-            iosDockTabItem(.communication)
-
-            iosCenterRecordButton
-                .padding(.horizontal, 4)
-
             iosDockTabItem(.device)
             iosDockTabItem(.settings)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .glassCapsule(interactive: false)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 24)
         .padding(.top, 8)
         .padding(.bottom, 4)
-    }
-
-    private var iosCenterRecordButton: some View {
-        let recording = workspace.isCapturingAudio
-        return Button {
-            Task { @MainActor in
-                if recording {
-                    await workspace.stopActiveCapture()
-                } else if workspace.ble.isConnected {
-                    await workspace.startBeanRecording()
-                } else {
-                    workspace.isShowingScanner = true
-                }
-            }
-        } label: {
-            Group {
-                if recording, let started = workspace.recordingStartedAt {
-                    TimelineView(.periodic(from: started, by: 1)) { tick in
-                        let sec = max(0, Int(tick.date.timeIntervalSince(started)))
-                        HStack(spacing: 5) {
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(Color.white)
-                                .frame(width: 8, height: 8)
-                            Text(String(format: "%02d:%02d", sec / 60, sec % 60))
-                                .font(Typo.sublabelStrong.monospacedDigit())
-                                .foregroundStyle(Color.white)
-                        }
-                        .padding(.horizontal, 13)
-                        .frame(height: 44)
-                        .background(Palette.recording, in: Capsule())
-                    }
-                } else {
-                    ZStack {
-                        Circle()
-                            .fill(Palette.ink)
-                            .frame(width: 46, height: 46)
-                        if workspace.ble.isConnected {
-                            Circle()
-                                .fill(Palette.recording)
-                                .frame(width: 15, height: 15)
-                        } else {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(Palette.onInk)
-                        }
-                    }
-                }
-            }
-        }
-        .buttonStyle(TactilePressStyle())
-        .accessibilityLabel(recording ? "停止录音" : (workspace.ble.isConnected ? "开始录音" : "扫描连接录音豆"))
-        .sensoryFeedback(.impact(weight: .medium), trigger: recording)
     }
 
     private func iosDockTabItem(_ tab: ActiveWorkspaceTab) -> some View {
@@ -466,7 +394,7 @@ struct WorkspaceShell: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: tab.symbol)
-                    .font(.system(size: 17.5, weight: active ? .semibold : .medium))
+                    .font(.system(size: 18, weight: active ? .semibold : .medium))
                 Text(tab.shortTitle)
                     .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                     .lineLimit(1)
@@ -543,11 +471,11 @@ struct WorkspaceShell: View {
     private func count(for filter: LibraryFilter) -> Int {
         switch filter {
         case .all:
-            return workspace.unpulledDeviceFiles.count + workspace.store.recordings.count
+            return workspace.deduplicatedAllLibraryCount
         case .onBean:
             return workspace.unpulledDeviceFiles.count
         case .inCloud:
-            return workspace.store.recordings.count
+            return workspace.store.recordings.filter { $0.syncStatus == .synced }.count
         }
     }
 }

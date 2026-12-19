@@ -89,15 +89,6 @@ enum DeviceCommands {
         ProtocolFrame.encode(cmdType: 0x01, cmdId: 0xBB, payload: Data([enabled ? 0x01 : 0x00]))
     }
 
-    // ── Audio Control (0x18) ─────────────────────────────────────────────
-    static func startRecord() -> Data {
-        ProtocolFrame.encode(cmdType: 0x18, cmdId: 0x82, payload: Data([0x01]))
-    }
-
-    static func pauseRecord() -> Data {
-        ProtocolFrame.encode(cmdType: 0x18, cmdId: 0x82, payload: Data([0x02]))
-    }
-
     // ── File Inventory & Transport (0x1A / 0x1B) ─────────────────────────
     static func listFilesWithEndTime(page: UInt16 = 0) -> Data {
         ProtocolFrame.encode(cmdType: 0x1B, cmdId: 0x0E, payload: Data.u16LE(page))
@@ -105,10 +96,6 @@ enum DeviceCommands {
 
     static func deleteFile(_ fileId: UInt32) -> Data {
         ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x10, payload: Data.u32LE(fileId))
-    }
-
-    static func startBtTransport(isIOS: Bool) -> Data {
-        ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0F, payload: Data([isIOS ? 0x01 : 0x00]))
     }
 
     static func startTransportAudioFile(fileId: UInt32, alreadyTransferred: UInt32 = 0, realtime: Bool = false) -> Data {

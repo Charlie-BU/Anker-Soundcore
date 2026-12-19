@@ -142,7 +142,7 @@ struct RecordingItem: Sendable, Codable, Equatable, Identifiable {
         sizeBytes: Int = 0,
         localAudioFilename: String? = nil,
         audioS3Key: String? = nil,
-        audioFormat: String? = "ogg",
+        audioFormat: String? = nil,
         highlightsMs: [Int] = [],
         speakerAliases: [String: String] = [:],
         transcriptText: String = "",
@@ -240,10 +240,8 @@ struct SavedBeanDevice: Sendable, Codable, Equatable, Identifiable {
 }
 
 struct AppPreferences: Sendable, Codable, Equatable {
-    var sttProvider: String = "apple" // "apple" | "soniox" | "moss"
     var sourceLanguage: String = "zh-CN"
     var targetLanguage: String = "en-US"
-    var guestLanguage: String = "en-US"
     var autoPullOnConnect: Bool = true
     var autoTranscribeAfterPull: Bool = true
     var autoCloudSync: Bool = true
@@ -251,20 +249,16 @@ struct AppPreferences: Sendable, Codable, Equatable {
     var findMyEnabled: Bool = false
 
     init(
-        sttProvider: String = "apple",
         sourceLanguage: String = "zh-CN",
         targetLanguage: String = "en-US",
-        guestLanguage: String = "en-US",
         autoPullOnConnect: Bool = true,
         autoTranscribeAfterPull: Bool = true,
         autoCloudSync: Bool = true,
         autoPushFeishu: Bool = true,
         findMyEnabled: Bool = false
     ) {
-        self.sttProvider = sttProvider
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
-        self.guestLanguage = guestLanguage
         self.autoPullOnConnect = autoPullOnConnect
         self.autoTranscribeAfterPull = autoTranscribeAfterPull
         self.autoCloudSync = autoCloudSync
@@ -272,12 +266,22 @@ struct AppPreferences: Sendable, Codable, Equatable {
         self.findMyEnabled = findMyEnabled
     }
 
+    private enum LegacyPreferenceKeys: String, CodingKey {
+        case sttProvider, guestLanguage
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.sttProvider = (try? c.decodeIfPresent(String.self, forKey: .sttProvider)) ?? "apple"
-        self.sourceLanguage = (try? c.decodeIfPresent(String.self, forKey: .sourceLanguage)) ?? "zh-CN"
-        self.targetLanguage = (try? c.decodeIfPresent(String.self, forKey: .targetLanguage)) ?? "en-US"
-        self.guestLanguage = (try? c.decodeIfPresent(String.self, forKey: .guestLanguage)) ?? "en-US"
+        let legacy = try? decoder.container(keyedBy: LegacyPreferenceKeys.self)
+        let hasLegacySchema = (legacy?.contains(.sttProvider) == true) || (legacy?.contains(.guestLanguage) == true)
+        var src = (try? c.decodeIfPresent(String.self, forKey: .sourceLanguage)) ?? "zh-CN"
+        let tgt = (try? c.decodeIfPresent(String.self, forKey: .targetLanguage)) ?? "en-US"
+        // Self-heal legacy CommunicationView configs where swapping languages left both source & target as en-US.
+        if hasLegacySchema && src == tgt && tgt == "en-US" {
+            src = "zh-CN"
+        }
+        self.sourceLanguage = src
+        self.targetLanguage = tgt
         self.autoPullOnConnect = (try? c.decodeIfPresent(Bool.self, forKey: .autoPullOnConnect)) ?? true
         self.autoTranscribeAfterPull = (try? c.decodeIfPresent(Bool.self, forKey: .autoTranscribeAfterPull)) ?? true
         self.autoCloudSync = (try? c.decodeIfPresent(Bool.self, forKey: .autoCloudSync)) ?? true
@@ -336,6 +340,7 @@ final class RecordingStore {
     let baseDirectory: URL
     let recordingsDirectory: URL
     private let snapshotURL: URL
+    var onRecordingRekeyed: (@MainActor (_ oldId: String, _ newId: String) -> Void)?
 
     private(set) var recordings: [RecordingItem] = []
     private(set) var deletedRecordingIds: Set<String> = []
@@ -355,6 +360,7 @@ final class RecordingStore {
         self.snapshotURL = dir.appendingPathComponent("library.json")
         prepareDirectories()
         load()
+        healPoisonedAudioCache()
     }
 
     private func prepareDirectories() {
@@ -388,12 +394,91 @@ final class RecordingStore {
     private func relatedAudioURLs(for filename: String) -> [URL] {
         let base = recordingsDirectory.appendingPathComponent(filename)
         let stem = base.deletingPathExtension()
-        return [
+        var urls: [URL] = [
             base,
             stem.appendingPathExtension("caf"),
             stem.appendingPathExtension("opus"),
+            stem.appendingPathExtension("ogg"),
+            stem.appendingPathExtension("m4a"),
+            stem.appendingPathExtension("mp4"),
+            stem.appendingPathExtension("mp3"),
             base.appendingPathExtension("wave.json"),
+            stem.appendingPathExtension("ogg").appendingPathExtension("wave.json"),
+            stem.appendingPathExtension("m4a").appendingPathExtension("wave.json"),
         ]
+        var seen = Set<String>()
+        urls = urls.filter { seen.insert($0.path).inserted }
+        return urls
+    }
+
+    /// Purges legacy poisoned `.ogg` / `.caf` / `.wave.json` cache files where non-Ogg media (e.g. Feishu `.m4a` / `.mp4`)
+    /// was previously saved under `.ogg` and sliced into static-noise `.caf`, and resets stale `audioFormat = "ogg"`.
+    @discardableResult
+    func healPoisonedAudioCache() -> Int {
+        var healedCount = 0
+        var mutated = false
+        for idx in recordings.indices {
+            if recordings[idx].source == .feishuMinutes
+                && recordings[idx].audioS3Key == nil
+                && recordings[idx].audioFormat?.lowercased() == "ogg" {
+                recordings[idx].audioFormat = nil
+                mutated = true
+            }
+            guard let filename = recordings[idx].localAudioFilename, !filename.isEmpty else { continue }
+            let url = recordingsDirectory.appendingPathComponent(filename)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                recordings[idx].localAudioFilename = nil
+                mutated = true
+                continue
+            }
+            let ext = (filename as NSString).pathExtension.lowercased()
+            if ext != "opus" {
+                let head = OggOpusMuxer.readFileMagic(at: url) ?? Data()
+                let magic = OggOpusMuxer.detectContainerExtension(head)
+                let isPoisoned = (ext == "ogg" && magic != "ogg") || magic == nil
+                if isPoisoned {
+                    for u in relatedAudioURLs(for: filename) {
+                        try? FileManager.default.removeItem(at: u)
+                    }
+                    recordings[idx].localAudioFilename = nil
+                    if recordings[idx].audioS3Key == nil {
+                        recordings[idx].audioFormat = nil
+                    }
+                    healedCount += 1
+                    mutated = true
+                }
+            }
+        }
+        if mutated { save() }
+        return healedCount
+    }
+
+    private func renameLocalAudioFiles(oldId: String, newId: String, currentFilename: String?) -> String? {
+        guard let oldFile = currentFilename, !oldFile.isEmpty else { return nil }
+        guard oldFile.lowercased().hasPrefix(oldId.lowercased()) else { return oldFile }
+        let ext = (oldFile as NSString).pathExtension
+        let newFile = ext.isEmpty ? newId : "\(newId).\(ext)"
+        let oldURL = recordingsDirectory.appendingPathComponent(oldFile)
+        let newURL = recordingsDirectory.appendingPathComponent(newFile)
+        if FileManager.default.fileExists(atPath: oldURL.path) {
+            try? FileManager.default.removeItem(at: newURL)
+            if (try? FileManager.default.moveItem(at: oldURL, to: newURL)) == nil {
+                return oldFile
+            }
+        }
+        for sibExt in ["caf", "wave.json"] {
+            let oldSib = sibExt == "wave.json"
+                ? oldURL.appendingPathExtension("wave.json")
+                : oldURL.deletingPathExtension().appendingPathExtension(sibExt)
+            let newSib = sibExt == "wave.json"
+                ? newURL.appendingPathExtension("wave.json")
+                : newURL.deletingPathExtension().appendingPathExtension(sibExt)
+            if FileManager.default.fileExists(atPath: oldSib.path) {
+                try? FileManager.default.removeItem(at: newSib)
+                try? FileManager.default.moveItem(at: oldSib, to: newSib)
+            }
+        }
+        return newFile
     }
 
     /// Calculates total disk usage of local audio cache (excluding active `.opus.part` transfer breakpoints).
@@ -573,26 +658,33 @@ final class RecordingStore {
             let ex = recordings[idx]
             let isAuthoritativeCloudRow = !markPendingSync && item.cloudRevision > 0
             // Adopt canonical cloud UUID if two devices imported the same bean file / Feishu Minute independently!
+            var didRekeyFrom: String?
             if isAuthoritativeCloudRow && ex.id != item.id {
-                if let oldFile = ex.localAudioFilename, oldFile.hasPrefix(ex.id) {
-                    let ext = (oldFile as NSString).pathExtension
-                    let newFile = ext.isEmpty ? item.id : "\(item.id).\(ext)"
-                    let oldURL = recordingsDirectory.appendingPathComponent(oldFile)
-                    let newURL = recordingsDirectory.appendingPathComponent(newFile)
-                    if (try? FileManager.default.moveItem(at: oldURL, to: newURL)) != nil {
-                        item.localAudioFilename = newFile
-                    } else {
-                        item.localAudioFilename = oldFile
-                    }
-                } else if item.localAudioFilename == nil {
-                    item.localAudioFilename = ex.localAudioFilename
-                }
+                item.localAudioFilename = renameLocalAudioFiles(
+                    oldId: ex.id,
+                    newId: item.id,
+                    currentFilename: ex.localAudioFilename
+                ) ?? item.localAudioFilename
+                didRekeyFrom = ex.id
             } else {
                 item.id = ex.id
                 if item.localAudioFilename == nil { item.localAudioFilename = ex.localAudioFilename }
             }
 
             if item.audioS3Key == nil { item.audioS3Key = ex.audioS3Key }
+            if item.audioFormat == nil && !(item.source == .feishuMinutes && item.audioS3Key == nil) {
+                item.audioFormat = ex.audioFormat
+            }
+            if let curLocal = item.localAudioFilename,
+               let curFmt = item.audioFormat?.lowercased(), !curFmt.isEmpty,
+               (curLocal as NSString).pathExtension.lowercased() != curFmt,
+               item.audioS3Key != nil {
+                // Cloud media format upgraded (e.g. archived `.m4a` replaced a prior extension); drop mismatched local cache.
+                for u in relatedAudioURLs(for: curLocal) {
+                    try? FileManager.default.removeItem(at: u)
+                }
+                item.localAudioFilename = nil
+            }
             if item.deviceSn == nil { item.deviceSn = ex.deviceSn }
             if item.deviceFileId == nil { item.deviceFileId = ex.deviceFileId }
             if item.feishuMinuteToken == nil { item.feishuMinuteToken = ex.feishuMinuteToken }
@@ -634,6 +726,9 @@ final class RecordingStore {
             }
             if item.cloudRevision == 0 { item.cloudRevision = ex.cloudRevision }
             recordings[idx] = item
+            if let oldId = didRekeyFrom {
+                onRecordingRekeyed?(oldId, item.id)
+            }
         } else {
             if !markPendingSync && item.cloudRevision > 0 {
                 item.speakerAliases = item.speakerAliases.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -686,8 +781,14 @@ final class RecordingStore {
             recordings.remove(at: dupIdx)
         }
         if let targetIdx = recordings.firstIndex(where: { $0.id == lowerOld }) {
+            recordings[targetIdx].localAudioFilename = renameLocalAudioFiles(
+                oldId: lowerOld,
+                newId: lowerNew,
+                currentFilename: recordings[targetIdx].localAudioFilename
+            )
             recordings[targetIdx].id = lowerNew
             save()
+            onRecordingRekeyed?(lowerOld, lowerNew)
         }
     }
 

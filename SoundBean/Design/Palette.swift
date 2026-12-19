@@ -51,13 +51,6 @@ enum Palette {
     static let inset = Color.themed(0xF6F7F9FF, 0x14161BFF)
     static let hover = Color.themed(0xF3F4F6FF, 0x242830FF)
 
-    // Backwards-compatible aliases mapped to crisp distinct layers
-    static let panel = surface
-    static let card = surface
-    static let raised = surfaceRaised
-    static let composer = surfaceRaised
-    static let control = canvas
-
     // Ink ramp (`--b-ink`, `--b-on-ink`, `--b-ink-2`, `--b-ink-3`)
     static let ink = Color.themed(0x18191CFF, 0xF2F3F6FF)
     static let onInk = Color.themed(0xFFFFFFFF, 0x131418FF)
@@ -99,9 +92,7 @@ enum Palette {
 /// and ensuring generous, effortless readability across both macOS Retina displays and iOS).
 enum Typo {
     #if os(macOS)
-    static let pageTitle = Font.system(size: 22, weight: .bold)
     static let heroTitle = Font.system(size: 21, weight: .semibold)
-    static let stageSpeech = Font.system(size: 20, weight: .semibold)
     static let sectionTitle = Font.system(size: 17, weight: .semibold)
     static let cardTitle = Font.system(size: 16, weight: .semibold)
     static let readingBody = Font.system(size: 16, weight: .regular)
@@ -120,9 +111,7 @@ enum Typo {
         .system(size: 14.5, weight: active ? .semibold : .regular)
     }
     #else
-    static let pageTitle = Font.system(size: 26, weight: .bold)
     static let heroTitle = Font.system(size: 22, weight: .semibold)
-    static let stageSpeech = Font.system(size: 21, weight: .semibold)
     static let sectionTitle = Font.system(size: 18, weight: .semibold)
     static let cardTitle = Font.system(size: 17, weight: .semibold)
     static let readingBody = Font.system(size: 17, weight: .regular)

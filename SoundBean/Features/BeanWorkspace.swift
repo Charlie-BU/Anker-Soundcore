@@ -3,24 +3,25 @@ import Foundation
 import Observation
 
 enum DeviceAuthStatus: String, Sendable, Equatable {
-    case unknown
+    case ready
     case authenticated
+    case bindingPendingConfirm
     case needsBinding
     case failed
 
     var label: String {
         switch self {
-        case .unknown: return "待校验"
+        case .ready: return "已就绪"
         case .authenticated: return "已鉴权"
-        case .needsBinding: return "待绑定"
-        case .failed: return "鉴权失败"
+        case .bindingPendingConfirm: return "请按机身键确认"
+        case .needsBinding: return "需绑定鉴权"
+        case .failed: return "鉴权未通过"
         }
     }
 }
 
 enum ActiveWorkspaceTab: String, Sendable, CaseIterable, Identifiable {
     case library
-    case communication
     case device
     case settings
 
@@ -29,7 +30,6 @@ enum ActiveWorkspaceTab: String, Sendable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .library: return "录音库"
-        case .communication: return "双语同传"
         case .device: return "录音豆硬件"
         case .settings: return "连接与设置"
         }
@@ -38,7 +38,6 @@ enum ActiveWorkspaceTab: String, Sendable, CaseIterable, Identifiable {
     var shortTitle: String {
         switch self {
         case .library: return "录音库"
-        case .communication: return "同传"
         case .device: return "录音豆"
         case .settings: return "设置"
         }
@@ -47,7 +46,6 @@ enum ActiveWorkspaceTab: String, Sendable, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .library: return "waveform"
-        case .communication: return "bubble.left.and.text.bubble.right"
         case .device: return "dot.radiowaves.left.and.right"
         case .settings: return "slider.horizontal.3"
         }
@@ -71,7 +69,7 @@ enum BeanFileSyncState: Equatable, Sendable {
 }
 
 /// Central `@MainActor @Observable` workspace orchestrator uniting D3200 BLE/SoftAP/OTA,
-/// Opus/CAF audio, Local/Railway cloud sync, Feishu Minutes, and Apple/Soniox/MOSS AI engines.
+/// Opus/M4A/CAF playback, Railway cloud sync, Feishu Minutes pipeline, and Apple on-device fallback AI.
 @MainActor
 @Observable
 final class BeanWorkspace {
@@ -80,7 +78,6 @@ final class BeanWorkspace {
     var store: RecordingStore
     let ble: BleTransport
     let crypto: DeviceCrypto
-    let realtimeStream: RealtimeBleStream
     let blePuller: BleFilePuller
     let softAp: SoftApExporter
     let otaUpdater: BesOtaUpdater
@@ -88,20 +85,30 @@ final class BeanWorkspace {
     let syncEngine: SyncEngine
     let feishuClient: FeishuMinutesClient
     let appleSpeech: AppleSpeechEngine
-    let soniox: SonioxEngine
-    let mossQueue: MossDiarizeQueue
 
     // UI Navigation & Transient Banners
-    var selectedTab: ActiveWorkspaceTab = .library
-    var selectedRecordingId: String?
+    var selectedTab: ActiveWorkspaceTab = .library {
+        didSet {
+            if selectedTab != oldValue {
+                errorBanner = nil
+            }
+        }
+    }
+    var selectedRecordingId: String? {
+        didSet {
+            if selectedRecordingId != oldValue {
+                errorBanner = nil
+            }
+        }
+    }
     var isShowingScanner = false
     var pendingPairConfirmation: PendingPairConfirmation?
     var bannerMessage: String?
     var errorBanner: String?
 
-    // Live Hardware & Audio State
+    // Hardware & Transfer Queue State
     var deviceInfo = DeviceInfoModel()
-    var authStatus: DeviceAuthStatus = .unknown
+    var authStatus: DeviceAuthStatus = .ready
     var encryptionReady = false
     var deviceFiles: [OfflineFileEntry] = []
     var activeBlePullFileId: UInt32?
@@ -109,9 +116,8 @@ final class BeanWorkspace {
     var blePullProgressByFileId: [UInt32: Double] = [:]
     var blePullReceivedBytesByFileId: [UInt32: Int] = [:]
     var blePausedBytesByFileId: [UInt32: Int] = [:]
+    /// Read-only reflection of whether the user pressed the physical record button on the D3200 hardware.
     var isRecordingOnBean = false
-    var recordingStartedAt: Date?
-    var liveSpeech = LiveSpeechSnapshot()
     var isTranscribingIds: Set<String> = []
     var isGeneratingMinutesIds: Set<String> = []
     var isTranslatingIds: Set<String> = []
@@ -120,15 +126,11 @@ final class BeanWorkspace {
     var isAutoReconnecting = false
     var deviceLogLines: [String] = []
 
-    // Standalone Microphone Capture (for Face-to-Face Communication when D3200 is not streaming)
-    private var localMicEngine: AVAudioEngine?
-    private(set) var isLocalMicStreaming = false
-    private var liveOpusDecoder: StreamingOpusDecoder?
-    private(set) var activeLiveRecordingId: String?
-    private var activeLiveTranslationTarget: String?
     private var packetSubId: UUID?
     private var connSubId: UUID?
     private var bannerClearTask: Task<Void, Never>?
+    private var bindConfirmTimeoutTask: Task<Void, Never>?
+    var isAwaitingBindAck = false
     private var explicitUserDisconnect = false
     private var isPerformingHandshake = false
     private var handshakeGeneration: UInt64 = 0
@@ -151,11 +153,6 @@ final class BeanWorkspace {
         self.store = recordingStore
         self.ble = transport
         self.crypto = deviceCrypto
-        self.realtimeStream = RealtimeBleStream(
-            transport: transport,
-            crypto: deviceCrypto,
-            recordingsDirectory: recordingStore.recordingsDirectory
-        )
         self.blePuller = BleFilePuller(
             transport: transport,
             crypto: deviceCrypto,
@@ -169,35 +166,14 @@ final class BeanWorkspace {
         self.otaUpdater = BesOtaUpdater(transport: transport)
         self.playback = PlaybackController()
         self.syncEngine = sync
-        self.feishuClient = FeishuMinutesClient(store: recordingStore, syncEngine: sync)
+        self.feishuClient = FeishuMinutesClient(syncEngine: sync)
         self.appleSpeech = AppleSpeechEngine()
-        self.soniox = SonioxEngine()
-        self.mossQueue = MossDiarizeQueue(store: recordingStore)
         self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: recordingStore.recordingsDirectory)
 
         wireCallbacks()
 
         if enableNetworkMonitor {
             sync.startMonitoring()
-            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: recordingStore.baseDirectory)
-            if !keys.mossApiKey.isEmpty {
-                mossQueue.resumePendingJobs(apiKey: keys.mossApiKey) { [weak self] _ in
-                    Task { @MainActor in await self?.syncEngine.syncNow() }
-                }
-            }
-        }
-    }
-
-    var isCapturingAudio: Bool {
-        isRecordingOnBean || isLocalMicStreaming
-    }
-
-    func stopActiveCapture() async {
-        if isRecordingOnBean {
-            await stopBeanRecording()
-        }
-        if isLocalMicStreaming {
-            await stopStandaloneMicConversation()
         }
     }
 
@@ -209,6 +185,21 @@ final class BeanWorkspace {
 
     var unpulledDeviceFiles: [OfflineFileEntry] {
         deviceFiles.filter { !isDeviceFileSynced($0) }
+    }
+
+    func isRepresentedByUnpulledBeanFile(_ rec: RecordingItem) -> Bool {
+        guard rec.audioS3Key == nil && rec.localAudioFilename == nil,
+              let fid = rec.deviceFileId else { return false }
+        if let recSn = rec.deviceSn, !recSn.isEmpty,
+           !deviceInfo.serialNumber.isEmpty,
+           recSn.caseInsensitiveCompare(deviceInfo.serialNumber) != .orderedSame {
+            return false
+        }
+        return unpulledDeviceFiles.contains(where: { $0.fileId == fid })
+    }
+
+    var deduplicatedAllLibraryCount: Int {
+        unpulledDeviceFiles.count + store.recordings.filter { !isRepresentedByUnpulledBeanFile($0) }.count
     }
 
     var isSyncingAnyBeanFile: Bool {
@@ -257,7 +248,7 @@ final class BeanWorkspace {
     }
 
     var glyphState: BeanPresenceState {
-        if isRecordingOnBean || realtimeStream.snapshot.active || isLocalMicStreaming {
+        if isRecordingOnBean {
             return .recording
         }
         if isSyncingAnyBeanFile || isSoftApSessionActive || syncEngine.isSyncing {
@@ -272,6 +263,16 @@ final class BeanWorkspace {
     // MARK: - Wiring
 
     private func wireCallbacks() {
+        store.onRecordingRekeyed = { [weak self] oldId, newId in
+            guard let self else { return }
+            self.playback.rekeyActiveRecording(from: oldId, to: newId)
+            if self.selectedRecordingId?.caseInsensitiveCompare(oldId) == .orderedSame {
+                self.selectedRecordingId = newId
+            }
+        }
+        playback.onPlaybackFailed = { [weak self] msg in
+            self?.showError("播放失败：\(msg)")
+        }
         ble.onDeviceDiscovered = { [weak self] dev in
             self?.handleDiscoveredDeviceForAutoReconnect(dev)
         }
@@ -307,33 +308,6 @@ final class BeanWorkspace {
             }
             if self.selectedRecordingId == deletedId {
                 self.selectedRecordingId = nil
-            }
-            if self.activeLiveRecordingId == deletedId {
-                self.activeLiveRecordingId = nil
-            }
-        }
-
-        appleSpeech.onLiveSnapshot = { [weak self] snap in
-            self?.handleLiveSpeechUpdate(snap)
-        }
-        soniox.onLiveSnapshot = { [weak self] snap in
-            self?.handleLiveSpeechUpdate(snap)
-        }
-
-        realtimeStream.onDecryptedOpusFrame = { [weak self] opusFrame in
-            guard let self else { return }
-            if self.liveOpusDecoder == nil {
-                self.liveOpusDecoder = try? StreamingOpusDecoder(targetSampleRate: 16_000)
-            }
-            if let pcm16 = self.liveOpusDecoder?.decodeFrame(opusFrame) {
-                self.feedLivePCM16(pcm16)
-            }
-        }
-
-        realtimeStream.onFinalizedFile = { [weak self] fileId, oggURL, highlights in
-            guard let self else { return }
-            Task { @MainActor in
-                await self.finalizeLiveRecording(fileId: fileId, oggURL: oggURL, highlights: highlights)
             }
         }
     }
@@ -405,7 +379,7 @@ final class BeanWorkspace {
            prevId.caseInsensitiveCompare(peripheralId) != .orderedSame {
             deviceInfo = DeviceInfoModel()
             deviceFiles = []
-            authStatus = .unknown
+            authStatus = .ready
         }
         try await ble.connect(peripheralId: peripheralId, displayNameHint: nameHint)
         isAutoReconnecting = false
@@ -436,6 +410,8 @@ final class BeanWorkspace {
         isAutoReconnecting = false
         reconnectTask?.cancel()
         reconnectTask = nil
+        bindConfirmTimeoutTask?.cancel()
+        bindConfirmTimeoutTask = nil
         stopBatteryKeepaliveTask()
         ble.disconnect()
     }
@@ -516,19 +492,20 @@ final class BeanWorkspace {
 
     private func handleDisconnected() {
         isPerformingHandshake = false
+        isAwaitingBindAck = false
+        bindConfirmTimeoutTask?.cancel()
+        bindConfirmTimeoutTask = nil
         stopBatteryKeepaliveTask()
         stopBleSyncQueue(keepBreakpoints: true)
         lastSyncedDeviceSignature = ""
         isRecordingOnBean = false
-        recordingStartedAt = nil
-        #if os(iOS)
-        RecordingLiveActivityManager.stop()
-        #endif
+        if authStatus == .bindingPendingConfirm {
+            authStatus = .ready
+        }
         if !isSoftApSessionActive {
             encryptionReady = false
             crypto.resetSession()
         }
-        realtimeStream.onRecordingStopped(settle: .milliseconds(300))
         if !explicitUserDisconnect && !isSoftApSessionActive {
             scheduleAutoReconnect(immediate: false)
         }
@@ -621,8 +598,7 @@ final class BeanWorkspace {
                       !self.isPerformingHandshake,
                       !self.isSyncingAnyBeanFile,
                       !self.isSoftApSessionActive,
-                      !self.otaUpdater.isUpdating,
-                      !self.realtimeStream.snapshot.active else { continue }
+                      !self.otaUpdater.isUpdating else { continue }
                 try? await self.ble.writeFrame(DeviceCommands.getDeviceInfo())
             }
         }
@@ -641,22 +617,23 @@ final class BeanWorkspace {
             }
         }
         crypto.resetSession()
+        isAwaitingBindAck = false
         encryptionReady = false
+        authStatus = .ready
         userPausedFileIds.removeAll()
         blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
-        realtimeStream.attach()
 
         // Allow GATT CCCD notification state to settle before issuing the first D3200 command (`PROTOCOL.md §4.1`).
         try? await Task.sleep(for: .milliseconds(250))
         guard ble.isConnected, handshakeGeneration == generation else { return }
 
-        // 1. Read 01/01 first so serialNumber, firmware, battery, and storage are known before 0B/8B key lookup.
+        // 1. Read 01/01 first so serialNumber, firmware, battery, and storage are known before optional 0B/8B key lookup.
         _ = await sendAndWaitPacket(DeviceCommands.getDeviceInfo(), timeout: .milliseconds(2200)) { pkt in
             pkt.cmdType == RxCmd.deviceInfoType && pkt.cmdId == RxCmd.deviceInfoId
         }
         guard ble.isConnected, handshakeGeneration == generation else { return }
 
-        // 2. Authenticate 0B/8B sequentially if we hold a binding key locally or synced from Railway.
+        // 2. Authenticate 0B/8B ONLY if we hold a saved binding key (never flag `.needsBinding` preemptively!).
         try? await Task.sleep(for: .milliseconds(180))
         await send0B8BAuthIfAvailable(waitResponse: true)
         guard ble.isConnected, handshakeGeneration == generation else { return }
@@ -678,7 +655,7 @@ final class BeanWorkspace {
         try? await Task.sleep(for: .milliseconds(180))
         try? await ble.writeFrame(DeviceCommands.syncTime())
 
-        // 5. List offline files (`1B/0E`) and start 15s keepalive battery poll.
+        // 5. List offline files (`1B/0E`) and start 15s keepalive battery/recording-state poll.
         try? await Task.sleep(for: .milliseconds(200))
         guard ble.isConnected, handshakeGeneration == generation else { return }
         _ = await sendAndWaitPacket(DeviceCommands.listFilesWithEndTime(page: 0), timeout: .milliseconds(2500)) { pkt in
@@ -693,9 +670,9 @@ final class BeanWorkspace {
 
     func send0B8BAuthIfAvailable(waitResponse: Bool = false) async {
         let sn = deviceInfo.serialNumber.isEmpty ? store.lastConnectedSerialNumber : deviceInfo.serialNumber
-        let creds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: store.baseDirectory)
-        guard let creds, let bindingKey = creds.bindingKey else {
-            if authStatus == .unknown { authStatus = .needsBinding }
+        guard let creds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: store.baseDirectory),
+              let bindingKey = creds.bindingKey else {
+            // Do NOT preemptively flag `.needsBinding`: non-enforcing firmwares work purely via `2E/01` session encryption!
             return
         }
         if let email = creds.email, !email.isEmpty {
@@ -703,7 +680,7 @@ final class BeanWorkspace {
             try? await Task.sleep(for: .milliseconds(150))
         }
         if let authPayload = DeviceCrypto.buildAuthPayload(accountId: creds.accountId, bindingKey: bindingKey) {
-            ble.log("正在发送 0B/8B 独立会话鉴权 (\(creds.accountId.prefix(8))…)")
+            ble.log("正在发送 0B/8B 会话鉴权 (\(creds.accountId.prefix(8))…)")
             if waitResponse {
                 _ = await sendAndWaitPacket(DeviceCommands.authenticate(authPayload), timeout: .milliseconds(2500)) { pkt in
                     pkt.cmdType == RxCmd.bindType && pkt.cmdId == RxCmd.authResultId
@@ -714,31 +691,51 @@ final class BeanWorkspace {
         }
     }
 
-    /// Performs standalone hardware binding (`0B/87 -> 0B/88` ECDH) directly with SoundBean (detached from Feishu app)
-    /// and syncs the derived 32-byte `bindingKey` to Railway for instant multi-device access.
+    /// Performs standalone hardware binding (`0B/87 -> 0B/88` ECDH) when required by firmware 03.56+
+    /// and syncs the derived 32-byte `bindingKey` to Railway for multi-device sharing.
     func performStandaloneHardwareBind() async {
         guard ble.isConnected else {
             showError("请先通过蓝牙连接录音豆后再执行绑定。")
             return
         }
+        bindConfirmTimeoutTask?.cancel()
         let session = crypto.startBindSession()
         do {
+            isAwaitingBindAck = true
+            authStatus = .bindingPendingConfirm
+            errorBanner = nil
             try await ble.writeFrame(
                 DeviceCommands.bindWithKey(accountId: session.accountId, publicKey65Bytes: session.publicKey)
             )
-            showNotice("已发起独立密钥绑定请求，若录音豆指示灯闪烁请轻按机身确认…")
+            showNotice("已发起绑定请求，请在 60 秒内轻按一次录音豆机身实体按键确认…")
+            bindConfirmTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self, self.authStatus == .bindingPendingConfirm else { return }
+                self.isAwaitingBindAck = false
+                self.crypto.clearBindSession()
+                self.authStatus = .needsBinding
+                self.showError("等待机身按键确认超时（未收到 0B/88）；若此前已绑定官方应用，请先点「先解绑旧账号」后再试。")
+            }
         } catch {
+            isAwaitingBindAck = false
+            authStatus = .needsBinding
+            crypto.clearBindSession()
             showError("发送绑定指令失败：\(error.localizedDescription)")
         }
     }
 
     func performStockUnbind() async {
         guard ble.isConnected else { return }
+        bindConfirmTimeoutTask?.cancel()
+        bindConfirmTimeoutTask = nil
+        isAwaitingBindAck = false
+        crypto.clearBindSession()
         do {
             try await ble.writeFrame(DeviceCommands.unbind())
-            KeychainStore.clearDeviceAuth(serialNumber: deviceInfo.serialNumber, appSupportDirectory: store.baseDirectory)
-            authStatus = .needsBinding
-            showNotice("已向录音豆发送解绑指令（离线录音不会被清除）。")
+            let sn = deviceInfo.serialNumber.isEmpty ? store.lastConnectedSerialNumber : deviceInfo.serialNumber
+            KeychainStore.clearDeviceAuth(serialNumber: sn, appSupportDirectory: store.baseDirectory)
+            authStatus = .ready
+            showNotice("已向录音豆发送解绑指令（机身离线录音不会被清除）。")
         } catch {
             showError("解绑失败：\(error.localizedDescription)")
         }
@@ -751,7 +748,7 @@ final class BeanWorkspace {
             return
         }
         await saveAndApplyAuthCredentials(creds)
-        showNotice("成功从蓝牙抓包提取并启用 32 字节绑定密钥，已同步至云端保险库。")
+        showNotice("成功从蓝牙抓包提取并启用 32 字节绑定密钥，已同步至云端共享。")
     }
 
     func saveManualAuthCredentials(accountId: String, bindingKeyHex: String, email: String? = nil) async {
@@ -765,7 +762,7 @@ final class BeanWorkspace {
             return
         }
         await saveAndApplyAuthCredentials(creds)
-        showNotice("已保存并应用 0B/8B 绑定凭证。")
+        showNotice("已保存并应用绑定凭证。")
     }
 
     private func saveAndApplyAuthCredentials(_ creds: DeviceAuthCredentials) async {
@@ -781,7 +778,8 @@ final class BeanWorkspace {
             )
         }
         if ble.isConnected {
-            await send0B8BAuthIfAvailable()
+            await send0B8BAuthIfAvailable(waitResponse: true)
+            _ = await ensureEncryptionSession(timeout: .seconds(3))
             try? await Task.sleep(for: .milliseconds(150))
             await refreshDeviceFiles()
         }
@@ -794,14 +792,13 @@ final class BeanWorkspace {
 
     // MARK: - BLE RX Packet Dispatch
 
-    private func handleBlePacket(_ pkt: DecodedPacket) {
+    func handleBlePacket(_ pkt: DecodedPacket) {
         // Handle 0B/8B auth result BEFORE generic `isRejected`, since 0B/8B reports bad key as `[0xFF]`!
         if pkt.cmdType == RxCmd.bindType && pkt.cmdId == RxCmd.authResultId {
             let code = pkt.payload.first ?? (pkt.isSuccess ? 0x00 : 0xFF)
             if code == 0x00 {
                 authStatus = .authenticated
                 ble.log("0B/8B 会话鉴权通过")
-                // Only run standalone post-auth refresh when triggered outside `performPostConnectHandshake`!
                 if !isPerformingHandshake {
                     Task { @MainActor in
                         if !self.deviceInfo.hasIdentity {
@@ -816,13 +813,79 @@ final class BeanWorkspace {
                 }
             } else {
                 authStatus = .failed
-                ble.log(String(format: "0B/8B 鉴权失败 (0x%02X)", code))
+                ble.log(String(format: "0B/8B 鉴权未通过 (0x%02X)，等待后续指令是否受限", code))
+            }
+            return
+        }
+
+        // Handle 0B/87 bind/unbind ACK BEFORE generic `isRejected` (both bindWithKey and unbind use cmd 0B/87!)
+        if pkt.cmdType == RxCmd.bindType && pkt.cmdId == RxCmd.bindResultId {
+            guard isAwaitingBindAck else {
+                ble.log("0B/87 解绑指令回包 ok=\(pkt.isSuccess) rejected=\(pkt.isRejected)")
+                return
+            }
+            isAwaitingBindAck = false
+            ble.log("0B/87 绑定请求回包 ok=\(pkt.isSuccess) rejected=\(pkt.isRejected)")
+            if pkt.isRejected || !pkt.isSuccess {
+                bindConfirmTimeoutTask?.cancel()
+                bindConfirmTimeoutTask = nil
+                crypto.clearBindSession()
+                authStatus = .needsBinding
+                showError("录音豆拒绝绑定请求；若设备曾绑定官方应用，请先点「先解绑旧账号」后再绑定。")
+            } else {
+                authStatus = .bindingPendingConfirm
+                showNotice("录音豆已收到绑定请求，请轻按一次机身实体按键完成确认…")
+            }
+            return
+        }
+
+        // Handle 0B/88 bind confirmation (both >= 100B 03.56+ ECDH payload and < 100B legacy short ACK)
+        if pkt.cmdType == RxCmd.bindType && pkt.cmdId == RxCmd.bindConfirmId {
+            isAwaitingBindAck = false
+            bindConfirmTimeoutTask?.cancel()
+            bindConfirmTimeoutTask = nil
+            if pkt.isRejected || !pkt.isSuccess {
+                crypto.clearBindSession()
+                authStatus = .needsBinding
+                showError("录音豆未通过绑定确认，请重试。")
+                return
+            }
+            if pkt.payload.count >= 100 {
+                if let confirm = BindConfirmPayload.parse(pkt.payload),
+                   let completed = crypto.completeBindSession(confirm) {
+                    let creds = DeviceAuthCredentials(
+                        accountId: completed.accountId,
+                        bindingKeyHex: completed.bindingKey.hexString(uppercase: false),
+                        email: nil
+                    )
+                    authStatus = .authenticated
+                    ble.log("0B/88 ECDH 绑定完成并校验通过")
+                    Task { @MainActor in
+                        await self.saveAndApplyAuthCredentials(creds)
+                        self.showNotice("录音豆绑定成功，密钥已同步至云端供双端共享。")
+                    }
+                } else {
+                    crypto.clearBindSession()
+                    authStatus = .needsBinding
+                    ble.log("0B/88 ECDH 共享密钥校验未通过")
+                    showError("录音豆绑定密钥校验未通过，请先点击「先解绑旧账号」后重试。")
+                }
+            } else {
+                // Non-enforcing / older firmware sends a short 0B/88 confirmation without 100B ECDH key material.
+                crypto.clearBindSession()
+                authStatus = .authenticated
+                ble.log("收到短格式 0B/88 绑定确认 (\(pkt.payload.count)B)，当前固件无需扩展绑定密钥")
+                showNotice("当前录音豆固件已确认就绪（无需扩展绑定密钥），可正常同步录音。")
+                Task { @MainActor in
+                    _ = await self.ensureEncryptionSession(timeout: .seconds(3))
+                    await self.refreshDeviceFiles()
+                }
             }
             return
         }
 
         if pkt.isRejected {
-            ble.log(String(format: "指令 %02X/%02X 被固件拒绝 (0xFF) — 需要 0B/8B 鉴权", pkt.cmdType, pkt.cmdId))
+            ble.log(String(format: "指令 %02X/%02X 被固件拒绝 (0xFF) — 该固件要求 0B/8B 绑定鉴权", pkt.cmdType, pkt.cmdId))
             if authStatus != .authenticated {
                 authStatus = .needsBinding
             }
@@ -831,16 +894,25 @@ final class BeanWorkspace {
 
         switch (pkt.cmdType, pkt.cmdId) {
         case (RxCmd.deviceInfoType, RxCmd.deviceInfoId):
+            let wasRecording = isRecordingOnBean
             let parsed = DeviceInfoModel.parsePacket(pkt.raw)
             deviceInfo = parsed
             isRecordingOnBean = parsed.recording
+            if parsed.recording && isSyncingAnyBeanFile {
+                stopBleSyncQueue(keepBreakpoints: true)
+            } else if wasRecording && !parsed.recording {
+                // Physical recording on the Bean just ended: refresh file list so it auto-enqueues to cloud!
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    await self.refreshDeviceFiles()
+                }
+            }
             if !parsed.serialNumber.isEmpty {
                 let existingAuth = KeychainStore.loadDeviceAuth(serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
                 let sig = "\(parsed.serialNumber)|\(ble.connectedDeviceId ?? "")|\(parsed.boxMac)|\(parsed.firmwareVersion)|\(existingAuth?.accountId ?? "")|\(existingAuth?.bindingKeyHex.prefix(8) ?? "")"
                 if sig != lastSyncedDeviceSignature {
                     lastSyncedDeviceSignature = sig
                     store.lastConnectedSerialNumber = parsed.serialNumber
-                    // Promote any pre-connect `"default"` key under the newly discovered serialNumber as well.
                     if let existingAuth {
                         KeychainStore.saveDeviceAuth(existingAuth, serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
                     }
@@ -880,29 +952,6 @@ final class BeanWorkspace {
             if pkt.payload.count >= 1 { deviceInfo.charging = pkt.payload[0] == 1 }
             if pkt.payload.count >= 2 { deviceInfo.boxCharging = pkt.payload[1] == 1 }
 
-        case (RxCmd.bindType, RxCmd.bindResultId):
-            ble.log("0B/87 绑定响应 ok=\(pkt.isSuccess)")
-            if pkt.isSuccess && crypto.hasSession {
-                showNotice("设备已响应绑定请求。")
-            }
-
-        case (RxCmd.bindType, RxCmd.bindConfirmId):
-            if let confirm = BindConfirmPayload.parse(pkt.payload),
-               let completed = crypto.completeBindSession(confirm) {
-                let creds = DeviceAuthCredentials(
-                    accountId: completed.accountId,
-                    bindingKeyHex: completed.bindingKey.hexString(uppercase: false),
-                    email: nil
-                )
-                ble.log("0B/88 ECDH 绑定完成并校验通过")
-                Task { @MainActor in
-                    await self.saveAndApplyAuthCredentials(creds)
-                    self.showNotice("录音豆独立绑定成功，密钥已存入本机 Keychain 与 Railway 云端。")
-                }
-            } else {
-                ble.log("0B/88 ECDH 共享密钥校验未通过，已忽略该响应")
-            }
-
         case (RxCmd.encryptType, RxCmd.encryptHandshakeId):
             if pkt.raw.count >= 106 {
                 let devPub = pkt.raw.subdata(in: 9..<74)
@@ -920,15 +969,27 @@ final class BeanWorkspace {
             deviceFiles = parsedList.files.sorted { $0.fileId > $1.fileId }
             blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
             ble.log("收到设备文件清单：\(deviceFiles.count) 条")
-            if let activeTs = parsedList.currentTransportTimestamp, activeTs > 0, isRecordingOnBean {
-                Task { @MainActor in
-                    await self.realtimeStream.startForFile(activeTs)
-                }
-            }
             autoEnqueueUnsyncedBeanFiles()
 
+        case (RxCmd.transportType, RxCmd.recordStatusId), (RxCmd.transportTypeAlt, RxCmd.recordStatusId):
+            // Hardware button started/stopped an active recording file on the Bean.
+            if pkt.payload.count >= 4 {
+                if pkt.payload.readU32LE(at: 0) > 0 {
+                    isRecordingOnBean = true
+                    if isSyncingAnyBeanFile {
+                        stopBleSyncQueue(keepBreakpoints: true)
+                    }
+                } else {
+                    Task { @MainActor in
+                        _ = try? await self.ble.writeFrame(DeviceCommands.getDeviceInfo())
+                    }
+                }
+            }
+
         case (RxCmd.audioType, RxCmd.audioControlId):
-            ble.log("18/82 录音状态确认 ok=\(pkt.isSuccess)")
+            Task { @MainActor in
+                _ = try? await self.ble.writeFrame(DeviceCommands.getDeviceInfo())
+            }
 
         case (RxCmd.moreSettingsType, RxCmd.findMyId):
             showNotice(store.preferences.findMyEnabled ? "已开启录音豆查找提示音" : "已关闭录音豆查找提示音")
@@ -946,107 +1007,17 @@ final class BeanWorkspace {
         }
     }
 
-    // MARK: - Live Recording & Real-Time Streaming
+    // MARK: - Highlights, Deletion & Audio Cache
 
-    func startBeanRecording() async {
-        guard ble.isConnected else {
-            showError("请先连接安克录音豆。")
-            return
+    func markPlaybackHighlight(for explicitRecordingId: String? = nil) {
+        guard let targetId = explicitRecordingId ?? playback.activeRecordingId ?? selectedRecordingId else { return }
+        let atMs = (playback.activeRecordingId == targetId) ? playback.currentTimeMs : 0
+        store.update(targetId, markPendingSync: true) { rec in
+            rec.highlightsMs.append(max(0, atMs))
         }
-        if isSyncingAnyBeanFile {
-            stopBleSyncQueue(keepBreakpoints: true)
-            try? await Task.sleep(for: .milliseconds(160))
-        }
-        do {
-            liveOpusDecoder = try? StreamingOpusDecoder(targetSampleRate: 16_000)
-            isRecordingOnBean = true
-            recordingStartedAt = .now
-
-            let liveItem = RecordingItem(
-                source: .d3200,
-                deviceSn: deviceInfo.serialNumber.isEmpty ? nil : deviceInfo.serialNumber,
-                title: "实时录音 \(Self.shortTimeFormatter.string(from: .now))",
-                recordedAt: .now,
-                sttProvider: store.preferences.sttProvider,
-                sourceLanguage: store.preferences.sourceLanguage,
-                syncStatus: .localOnly
-            )
-            let saved = store.upsert(liveItem, markPendingSync: false)
-            activeLiveRecordingId = saved.id
-            if selectedTab == .library {
-                selectedRecordingId = saved.id
-            }
-            #if os(iOS)
-            RecordingLiveActivityManager.startIfSupported(deviceName: ble.connectedDeviceName ?? "soundcore Work")
-            #endif
-
-            await startPreferredLiveSpeechEngine(twoWayConversation: selectedTab == .communication)
-            try await ble.writeFrame(DeviceCommands.startRecord())
-            try? await Task.sleep(for: .milliseconds(350))
-            await refreshDeviceFiles()
-        } catch {
-            isRecordingOnBean = false
-            if let placeholderId = activeLiveRecordingId {
-                activeLiveRecordingId = nil
-                store.delete(id: placeholderId, recordRemoteTombstone: false)
-            }
-            showError("启动录音失败：\(error.localizedDescription)")
-        }
-    }
-
-    func stopBeanRecording() async {
-        if isLocalMicStreaming {
-            await stopStandaloneMicConversation()
-            return
-        }
-        guard ble.isConnected else {
-            isRecordingOnBean = false
-            return
-        }
-        isRecordingOnBean = false
-        recordingStartedAt = nil
-        #if os(iOS)
-        RecordingLiveActivityManager.stop()
-        #endif
-        try? await ble.writeFrame(DeviceCommands.pauseRecord())
-        if realtimeStream.snapshot.active {
-            // Let finalizeLiveRecording finish live speech AFTER the 1.6s BLE slice settle!
-            realtimeStream.onRecordingStopped(settle: .milliseconds(1600))
-        } else {
-            let outcome = await finishActiveLiveSpeechEngine()
-            if let placeholderId = activeLiveRecordingId {
-                activeLiveRecordingId = nil
-                if let outcome, !outcome.text.isEmpty {
-                    store.update(placeholderId, markPendingSync: true) { rec in
-                        rec.transcriptText = outcome.text
-                        rec.transcriptSegments = outcome.segments
-                    }
-                } else if store.recording(byId: placeholderId)?.localAudioFilename == nil {
-                    store.delete(id: placeholderId, recordRemoteTombstone: false)
-                }
-            }
-        }
-        try? await Task.sleep(for: .milliseconds(600))
-        await refreshDeviceFiles()
-    }
-
-    func markLiveHighlight(for explicitRecordingId: String? = nil) {
-        realtimeStream.markManualHighlight()
-        if let liveId = activeLiveRecordingId, (explicitRecordingId == nil || explicitRecordingId == liveId) {
-            let elapsedMs = recordingStartedAt.map { Int(Date.now.timeIntervalSince($0) * 1000) } ?? 0
-            store.update(liveId, markPendingSync: false) { rec in
-                rec.highlightsMs.append(max(0, elapsedMs))
-            }
-            showNotice("已标记重点 ★ \(RecordingItem.formatTimestamp(ms: elapsedMs))")
-        } else if let targetId = explicitRecordingId ?? playback.activeRecordingId ?? selectedRecordingId {
-            let atMs = (playback.activeRecordingId == targetId) ? playback.currentTimeMs : 0
-            store.update(targetId, markPendingSync: true) { rec in
-                rec.highlightsMs.append(max(0, atMs))
-            }
-            showNotice("已在 \(RecordingItem.formatTimestamp(ms: atMs)) 添加重点 ★")
-            if store.preferences.autoCloudSync {
-                Task { @MainActor in await self.syncEngine.syncNow() }
-            }
+        showNotice("已在 \(RecordingItem.formatTimestamp(ms: atMs)) 添加重点 ★")
+        if store.preferences.autoCloudSync {
+            Task { @MainActor in await self.syncEngine.syncNow() }
         }
     }
 
@@ -1066,7 +1037,6 @@ final class BeanWorkspace {
             }
             store.clearBeanFileCloudDeleted(deviceSn: existing.deviceSn ?? deviceInfo.serialNumber, fileId: fid)
         } else if let fid = existing?.deviceFileId {
-            // Remember cloud-only deletion so auto-sync on next reconnect does not resurrect this file from the Bean.
             store.markBeanFileCloudDeleted(deviceSn: existing?.deviceSn ?? deviceInfo.serialNumber, fileId: fid)
         }
 
@@ -1076,9 +1046,6 @@ final class BeanWorkspace {
         if selectedRecordingId == lower {
             selectedRecordingId = nil
         }
-        if activeLiveRecordingId == lower {
-            activeLiveRecordingId = nil
-        }
         store.delete(id: lower)
         showNotice(alsoDeleteFromBean ? "已彻底删除（云端与录音豆机身）" : "已删除云端记录")
         if store.preferences.autoCloudSync {
@@ -1087,8 +1054,7 @@ final class BeanWorkspace {
     }
 
     var clearableAudioCacheBytes: Int64 {
-        let liveExclusions: Set<String> = Set([realtimeStream.snapshot.opusURL?.lastPathComponent].compactMap { $0 })
-        return store.clearableAudioCacheBytes(excludingFilenames: liveExclusions)
+        store.clearableAudioCacheBytes()
     }
 
     @discardableResult
@@ -1098,225 +1064,10 @@ final class BeanWorkspace {
            rec.syncStatus == .synced && rec.audioS3Key != nil {
             playback.stop()
         }
-        let liveExclusions: Set<String> = Set([realtimeStream.snapshot.opusURL?.lastPathComponent].compactMap { $0 })
-        let freed = store.clearSyncedAudioCache(excludingFilenames: liveExclusions)
+        let freed = store.clearSyncedAudioCache()
         let mb = Double(freed) / 1_048_576.0
         showNotice(freed > 0 ? String(format: "已清除 %.1f MB 本地缓存", mb) : "当前没有可清理的缓存")
         return freed
-    }
-
-    private func finalizeLiveRecording(fileId: UInt32, oggURL: URL, highlights: [Int]) async {
-        let speechOutcome = await finishActiveLiveSpeechEngine()
-        let transTarget = activeLiveTranslationTarget ?? store.preferences.targetLanguage
-        activeLiveTranslationTarget = nil
-        let size = (try? oggURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let playerDurMs: Int = {
-            if let caf = try? OpusCodec.ensurePlayableURL(for: oggURL),
-               let p = try? AVAudioPlayer(contentsOf: caf) {
-                return Int(p.duration * 1000)
-            }
-            return speechOutcome?.durationMs ?? 0
-        }()
-
-        let targetId = activeLiveRecordingId ?? UUID().uuidString.lowercased()
-        activeLiveRecordingId = nil
-
-        let item = RecordingItem(
-            id: targetId,
-            source: .d3200,
-            deviceSn: deviceInfo.serialNumber.isEmpty ? nil : deviceInfo.serialNumber,
-            deviceFileId: fileId,
-            title: store.recording(byId: targetId)?.title ?? "实时录音",
-            recordedAt: store.recording(byId: targetId)?.recordedAt ?? .now,
-            durationMs: playerDurMs,
-            sizeBytes: size,
-            localAudioFilename: oggURL.lastPathComponent,
-            audioFormat: "ogg",
-            highlightsMs: highlights,
-            transcriptText: speechOutcome?.text ?? liveSpeech.transcriptText,
-            transcriptSegments: speechOutcome?.segments ?? liveSpeech.segments,
-            translations: liveSpeech.translatedText.isEmpty ? [:] : [transTarget: liveSpeech.translatedText],
-            sttProvider: store.preferences.sttProvider,
-            sourceLanguage: store.preferences.sourceLanguage,
-            syncStatus: .pendingUpload
-        )
-        let merged = store.upsert(item, markPendingSync: true)
-
-        if store.preferences.autoTranscribeAfterPull {
-            if !merged.hasTranscript {
-                await transcribeRecording(merged.id)
-            } else {
-                await generateMinutes(for: merged.id)
-            }
-        }
-        if store.preferences.autoCloudSync {
-            await syncEngine.syncNow()
-        }
-    }
-
-    // MARK: - Face-to-Face Standalone Mic Stream (when D3200 is not streaming)
-
-    func toggleConversationListening() async {
-        if isRecordingOnBean {
-            await stopBeanRecording()
-        } else if isLocalMicStreaming {
-            await stopStandaloneMicConversation()
-        } else if ble.isConnected {
-            await startBeanRecording()
-        } else {
-            await startStandaloneMicConversation()
-        }
-    }
-
-    func startStandaloneMicConversation() async {
-        guard !isLocalMicStreaming else { return }
-        await startPreferredLiveSpeechEngine(twoWayConversation: true)
-
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0,
-              let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
-            showError("无法初始化麦克风音频输入。")
-            return
-        }
-
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
-        try? AVAudioSession.sharedInstance().setActive(true)
-        #endif
-
-        Self.installRealtimeMicTap(
-            on: inputNode,
-            hardwareFormat: hwFormat,
-            targetFormat: targetFmt,
-            converter: converter
-        ) { [weak self] pcm in
-            Task { @MainActor [weak self] in
-                self?.feedLivePCM16(pcm)
-            }
-        }
-
-        do {
-            try engine.start()
-            localMicEngine = engine
-            isLocalMicStreaming = true
-            recordingStartedAt = .now
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            showError("无法启动本机麦克风：\(error.localizedDescription)")
-        }
-    }
-
-    nonisolated private static func installRealtimeMicTap(
-        on inputNode: AVAudioInputNode,
-        hardwareFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat,
-        converter: AVAudioConverter,
-        onPCM16: @escaping @Sendable (Data) -> Void
-    ) {
-        final class UnsafeAudioBox: @unchecked Sendable {
-            let targetFormat: AVAudioFormat
-            let converter: AVAudioConverter
-            let hwRate: Double
-            init(targetFormat: AVAudioFormat, converter: AVAudioConverter, hwRate: Double) {
-                self.targetFormat = targetFormat
-                self.converter = converter
-                self.hwRate = hwRate
-            }
-        }
-        let box = UnsafeAudioBox(targetFormat: targetFormat, converter: converter, hwRate: hardwareFormat.sampleRate)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hardwareFormat) { buffer, _ in
-            let outCap = AVAudioFrameCount(Double(buffer.frameLength) * 16_000.0 / box.hwRate + 64)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: box.targetFormat, frameCapacity: outCap) else { return }
-            var supplied = false
-            var err: NSError?
-            _ = box.converter.convert(to: outBuf, error: &err) { _, st in
-                if supplied { st.pointee = .noDataNow; return nil }
-                supplied = true; st.pointee = .haveData; return buffer
-            }
-            let frames = Int(outBuf.frameLength)
-            guard frames > 0, let ch = outBuf.int16ChannelData?[0] else { return }
-            onPCM16(Data(bytes: ch, count: frames * 2))
-        }
-    }
-
-    func stopStandaloneMicConversation() async {
-        localMicEngine?.inputNode.removeTap(onBus: 0)
-        localMicEngine?.stop()
-        localMicEngine = nil
-        isLocalMicStreaming = false
-        recordingStartedAt = nil
-        _ = await finishActiveLiveSpeechEngine()
-    }
-
-    private func startPreferredLiveSpeechEngine(twoWayConversation: Bool) async {
-        let targetLang = twoWayConversation ? store.preferences.guestLanguage : store.preferences.targetLanguage
-        activeLiveTranslationTarget = targetLang
-        liveSpeech = LiveSpeechSnapshot(isActive: true)
-        let provider = SttProviderKind(rawValue: store.preferences.sttProvider) ?? .apple
-        let keys = KeychainStore.loadProviderKeys(appSupportDirectory: store.baseDirectory)
-
-        if (provider == .soniox || twoWayConversation), !keys.sonioxApiKey.isEmpty {
-            let mode: SonioxTranslationMode = twoWayConversation
-                ? .twoWay(languageA: store.preferences.sourceLanguage, languageB: store.preferences.guestLanguage)
-                : .oneWay(target: store.preferences.targetLanguage)
-            do {
-                try await soniox.startLiveStream(
-                    apiKey: keys.sonioxApiKey,
-                    sourceLanguage: store.preferences.sourceLanguage,
-                    translation: mode
-                )
-                return
-            } catch {
-                ble.log("Soniox 实时流回退至 Apple 端侧: \(error.localizedDescription)")
-            }
-        }
-
-        do {
-            try await appleSpeech.startLiveStream(sourceLanguage: store.preferences.sourceLanguage, targetLanguage: targetLang)
-        } catch {
-            liveSpeech.errorMessage = error.localizedDescription
-        }
-    }
-
-    private func feedLivePCM16(_ pcm16: Data) {
-        appleSpeech.appendLivePCM16(pcm16)
-        soniox.appendLivePCM16(pcm16)
-    }
-
-    private func finishActiveLiveSpeechEngine() async -> CompletedSpeechResult? {
-        async let a = appleSpeech.finishLiveStream()
-        async let s = soniox.finishLiveStream()
-        let (appleRes, sonioxRes) = await (a, s)
-        liveSpeech.isActive = false
-        if let sonioxRes, !sonioxRes.text.isEmpty { return sonioxRes }
-        return appleRes
-    }
-
-    private func handleLiveSpeechUpdate(_ snap: LiveSpeechSnapshot) {
-        liveSpeech = snap
-        #if os(iOS)
-        if isRecordingOnBean, let started = recordingStartedAt {
-            let count = activeLiveRecordingId.flatMap { store.recording(byId: $0)?.highlightsMs.count } ?? 0
-            RecordingLiveActivityManager.update(
-                elapsedSeconds: max(0, Int(Date.now.timeIntervalSince(started))),
-                highlightCount: count,
-                snippet: snap.transcriptText
-            )
-        }
-        #endif
-        if let liveId = activeLiveRecordingId, !snap.transcriptText.isEmpty {
-            let transTarget = activeLiveTranslationTarget ?? store.preferences.targetLanguage
-            store.update(liveId, markPendingSync: false) { rec in
-                rec.transcriptText = snap.transcriptText
-                rec.transcriptSegments = snap.segments
-                if !snap.translatedText.isEmpty {
-                    rec.translations[transTarget] = snap.translatedText
-                }
-            }
-        }
     }
 
     // MARK: - BLE Serial FIFO Sync Queue, Breakpoint Resume & SoftAP Batch Wi-Fi Export
@@ -1345,6 +1096,7 @@ final class BeanWorkspace {
         guard store.preferences.autoPullOnConnect,
               ble.isConnected,
               encryptionReady,
+              authStatus != .needsBinding,
               !isPerformingHandshake,
               !isRecordingOnBean,
               !isSoftApSessionActive else { return }
@@ -1444,7 +1196,6 @@ final class BeanWorkspace {
                         }
                     }
 
-                    // Immediately clear progress bar BEFORE cloud upload / AI pipeline so completed items never show stuck bars!
                     if self.bleQueueGeneration == myGen {
                         self.activeBlePullFileId = nil
                         self.blePullProgressByFileId.removeValue(forKey: file.fileId)
@@ -1474,8 +1225,17 @@ final class BeanWorkspace {
                     if self.userPausedFileIds.contains(file.fileId) {
                         self.showNotice("已中止「\(file.defaultTitle)」的同步，进度已保留")
                     }
-                    // Brief settle before requesting the next queued file so stray packets from the cancelled pull drain cleanly.
                     try? await Task.sleep(for: .milliseconds(220))
+                } catch BlePullError.rejectedByDevice {
+                    self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
+                    guard self.bleQueueGeneration == myGen else { break }
+                    self.activeBlePullFileId = nil
+                    self.blePullProgressByFileId.removeValue(forKey: file.fileId)
+                    self.blePullReceivedBytesByFileId.removeValue(forKey: file.fileId)
+                    self.authStatus = .needsBinding
+                    self.bleSyncQueue.removeAll()
+                    self.showError("当前录音豆固件要求完成一次硬件绑定鉴权，请前往「录音豆 → 高级设置」点击绑定。")
+                    break
                 } catch let BlePullError.incompleteTransfer(received, _) {
                     self.blePausedBytesByFileId = AudioPartialResume.listPartials(in: self.store.recordingsDirectory)
                     guard self.bleQueueGeneration == myGen else { break }
@@ -1508,8 +1268,8 @@ final class BeanWorkspace {
         if store.preferences.autoCloudSync && syncEngine.isPaired {
             await syncEngine.syncNow()
         }
-        // When Feishu is connected on Railway + autoPushFeishu is enabled, Railway pushes to Feishu Minutes
-        // and polls back speaker-diarized transcript + real AI minutes automatically (don't overwrite with Apple Dictation!).
+        // Feishu-primary pipeline: when Feishu is connected on Railway + autoPushFeishu is enabled,
+        // Railway pushes to Feishu Minutes and polls back speaker-diarized transcript + AI minutes automatically.
         if syncEngine.isPaired && syncEngine.feishuStatus.connected && store.preferences.autoPushFeishu {
             syncEngine.startFeishuArtifactPollerIfNeeded()
             return
@@ -1534,7 +1294,7 @@ final class BeanWorkspace {
             return
         }
         guard !isRecordingOnBean else {
-            showError("录音豆正在录音中，请先停止录音后再启动 Wi-Fi 快传。")
+            showError("录音豆正在机身录音中，请等录音结束后再启动 Wi-Fi 快传。")
             return
         }
         if isSyncingAnyBeanFile {
@@ -1556,7 +1316,6 @@ final class BeanWorkspace {
         do {
             let ep = try await softAp.openSoftAp { [weak self] in
                 guard let self else { return }
-                // Match Anker SDK `handleConfigSuccess()`: release BLE radio so D3200 2.4 GHz SoftAP boots without RF contention.
                 self.isAutoReconnecting = false
                 self.reconnectTask?.cancel()
                 self.reconnectTask = nil
@@ -1571,6 +1330,10 @@ final class BeanWorkspace {
             } else {
                 startSoftApSubnetWatcher(endpoint: ep)
             }
+        } catch SoftApError.rejectedByDevice {
+            pendingSoftApTargets = []
+            authStatus = .needsBinding
+            showError("当前录音豆固件要求完成一次硬件绑定鉴权，请前往「录音豆 → 高级设置」点击绑定。")
         } catch SoftApError.cancelled {
             pendingSoftApTargets = []
         } catch {
@@ -1588,8 +1351,6 @@ final class BeanWorkspace {
                 guard !Task.isCancelled, let self else { return }
                 guard self.softAp.progress.phase == .awaitingJoin else { return }
                 if self.softAp.isOnSoftApSubnet(endpoint) {
-                    // Clear watcher reference FIRST and spawn an independent Task so `runBatchSoftApTransfer`
-                    // never cancels its own executing task (`Swift.CancellationError` code 1).
                     self.softApSubnetWatchTask = nil
                     Task { @MainActor [weak self] in
                         await self?.runBatchSoftApTransfer(endpoint: endpoint)
@@ -1642,6 +1403,10 @@ final class BeanWorkspace {
         } catch let SoftApError.notJoinedHotspot(ssid, _) {
             showError("尚未检测到接入热点「\(ssid)」（密码已复制），在系统 Wi-Fi 中连接后将自动开始。")
             startSoftApSubnetWatcher(endpoint: endpoint)
+        } catch SoftApError.rejectedByDevice {
+            blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
+            authStatus = .needsBinding
+            showError("当前录音豆固件要求完成一次硬件绑定鉴权，请取消快传并在重连蓝牙后前往高级设置绑定。")
         } catch SoftApError.cancelled {
             pendingSoftApTargets = []
             blePausedBytesByFileId = AudioPartialResume.listPartials(in: store.recordingsDirectory)
@@ -1693,6 +1458,10 @@ final class BeanWorkspace {
         let ack = await sendAndWaitPacket(DeviceCommands.deleteFile(fileId), timeout: .seconds(3)) { pkt in
             (pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt) && pkt.cmdId == RxCmd.deleteId
         }
+        if ack?.isRejected == true {
+            authStatus = .needsBinding
+            return false
+        }
         guard let ack, ack.isSuccess else {
             return false
         }
@@ -1709,6 +1478,8 @@ final class BeanWorkspace {
         let ok = await eraseDeviceFileOnHardware(fileId)
         if ok {
             store.clearBeanFileCloudDeleted(deviceSn: deviceInfo.serialNumber, fileId: fileId)
+        } else if authStatus == .needsBinding {
+            showError("当前录音豆固件要求完成一次硬件绑定鉴权后才可删除机身文件。")
         } else {
             showError("录音豆删除机身文件失败或超时，请保持蓝牙连接后重试。")
         }
@@ -1733,14 +1504,15 @@ final class BeanWorkspace {
         try? await ble.writeFrame(DeviceCommands.listDeviceLogs())
     }
 
-    // MARK: - Playback, Transcription, Translation, Minutes & Feishu
+    // MARK: - Playback, Apple On-Device Fallback STT/Translation/Minutes & Feishu
 
     func togglePlayback(for item: RecordingItem) async {
+        errorBanner = nil
+        if playback.activeRecordingId == item.id {
+            playback.togglePlayPause()
+            return
+        }
         do {
-            if playback.activeRecordingId == item.id {
-                playback.togglePlayPause()
-                return
-            }
             let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: item.id)
             try playback.loadAndPlay(
                 recordingId: item.id,
@@ -1750,11 +1522,40 @@ final class BeanWorkspace {
                 fallbackDurationMs: item.durationMs
             )
         } catch {
+            // Stop any prior recording's active player so stale pause button / wrong duration never coexist with a new failure!
+            playback.stop()
             showError("播放失败：\(error.localizedDescription)")
         }
     }
 
-    func transcribeRecording(_ id: String, overrideProvider: SttProviderKind? = nil) async {
+    func seekAndPlay(for item: RecordingItem, targetMs: Int, autoStart: Bool = true) async {
+        errorBanner = nil
+        if playback.activeRecordingId == item.id {
+            playback.seek(toMs: targetMs)
+            if autoStart && !playback.isPlaying {
+                playback.resume()
+            }
+            return
+        }
+        do {
+            let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: item.id)
+            try playback.loadAndPlay(
+                recordingId: item.id,
+                title: item.title,
+                localURL: resolved.localURL,
+                remoteURL: resolved.remoteURL,
+                fallbackDurationMs: item.durationMs,
+                autoPlay: autoStart
+            )
+            playback.seek(toMs: targetMs)
+        } catch {
+            playback.stop()
+            showError("播放失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Apple on-device offline fallback transcription (used only when Feishu is disconnected or user explicitly confirms fallback).
+    func transcribeRecording(_ id: String) async {
         guard !isTranscribingIds.contains(id), let existing = store.recording(byId: id) else { return }
         isTranscribingIds.insert(id)
         defer { isTranscribingIds.remove(id) }
@@ -1762,27 +1563,12 @@ final class BeanWorkspace {
         do {
             let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: id)
             guard let localURL = resolved.localURL else {
-                showError("该录音暂无可离线读取的本地音频文件。")
+                showError("飞书妙记正在后台转存音频，完成后即可离线转写。")
                 return
             }
 
-            let provider = overrideProvider ?? (SttProviderKind(rawValue: store.preferences.sttProvider) ?? .apple)
             let sourceLang = existing.sourceLanguage ?? store.preferences.sourceLanguage
-            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: store.baseDirectory)
-            let outcome: CompletedSpeechResult
-
-            switch provider {
-            case .apple:
-                outcome = try await appleSpeech.transcribeAudioFile(url: localURL, sourceLanguage: sourceLang)
-            case .soniox:
-                outcome = try await SonioxEngine.transcribeAudioFile(
-                    url: localURL,
-                    apiKey: keys.sonioxApiKey,
-                    sourceLanguage: sourceLang
-                )
-            case .moss:
-                outcome = try await mossQueue.transcribeRecording(recordingId: id, audioURL: localURL, apiKey: keys.mossApiKey)
-            }
+            let outcome = try await appleSpeech.transcribeAudioFile(url: localURL, sourceLanguage: sourceLang)
 
             store.update(id, markPendingSync: true) { rec in
                 rec.transcriptText = outcome.text
@@ -1790,18 +1576,18 @@ final class BeanWorkspace {
                 if let d = outcome.durationMs, d > 0 && rec.durationMs <= 0 {
                     rec.durationMs = d
                 }
-                rec.sttProvider = provider.rawValue
+                rec.sttProvider = "apple"
                 rec.sourceLanguage = outcome.language ?? sourceLang
             }
 
-            if store.preferences.autoTranscribeAfterPull {
+            if store.preferences.autoTranscribeAfterPull && !(store.recording(byId: id)?.hasDigest == true) {
                 await generateMinutes(for: id)
             }
             if store.preferences.autoCloudSync {
                 await syncEngine.syncNow()
             }
         } catch {
-            showError("转写失败：\(error.localizedDescription)")
+            showError("端侧转写失败：\(error.localizedDescription)")
         }
     }
 
@@ -1840,7 +1626,7 @@ final class BeanWorkspace {
         )
         store.update(id, markPendingSync: true) { rec in
             rec.aiDigest = outcome.digest
-            if rec.title.hasPrefix("20") || rec.title.hasPrefix("实时录音") || rec.title.hasPrefix("录音 ") {
+            if rec.feishuMinuteToken == nil && (rec.title.hasPrefix("20") || rec.title.hasPrefix("录音 ")) {
                 rec.title = outcome.suggestedTitle
             }
         }
@@ -1849,24 +1635,27 @@ final class BeanWorkspace {
         }
     }
 
-    func syncFeishuMinutes(query: String? = nil, urlOrToken: String? = nil, preferLocalCli: Bool = false) async {
+    func syncFeishuMinutes(query: String? = nil, urlOrToken: String? = nil) async {
         guard !isSyncingFeishu else { return }
+        guard syncEngine.isPaired else {
+            selectedTab = .settings
+            showError("请先在设置中配对连接 Railway 云端工作区。")
+            return
+        }
+        guard syncEngine.feishuStatus.connected else {
+            selectedTab = .settings
+            showError("尚未连接飞书账号，请在「设置 → 飞书妙记互通」中完成网页 OAuth 授权。")
+            return
+        }
         isSyncingFeishu = true
         defer { isSyncingFeishu = false }
 
         do {
-            #if os(macOS)
-            if preferLocalCli || (!syncEngine.feishuStatus.connected && FeishuMinutesClient.detectLocalLarkCliPath() != nil) {
-                let res = try await feishuClient.syncViaLocalLarkCli(query: query, minuteUrlOrToken: urlOrToken)
-                showNotice("已通过飞书同步 \(res.syncedCount) 条妙记，并上传至 Railway 多端共享。")
-                return
-            }
-            #endif
             let res = try await feishuClient.syncFromCloud(query: query, minuteUrlOrToken: urlOrToken)
             if !res.permissionDeniedTokens.isEmpty {
-                showNotice("已同步 \(res.syncedCount) 条妙记（\(res.permissionDeniedTokens.count) 条需申请查看权限）")
+                showNotice("已同步 \(res.syncedCount) 条妙记（\(res.permissionDeniedTokens.count) 条需申请查看权限），音频正在后台转存云端")
             } else {
-                showNotice("已同步 \(res.syncedCount) 条飞书妙记")
+                showNotice("已同步 \(res.syncedCount) 条飞书妙记，纯音频正在后台转存云端")
             }
         } catch {
             showError("飞书妙记同步失败：\(error.localizedDescription)")
@@ -1875,18 +1664,23 @@ final class BeanWorkspace {
 
     func pushRecordingToFeishu(_ id: String) async {
         guard !isPushingFeishuIds.contains(id) else { return }
+        guard syncEngine.feishuStatus.connected else {
+            selectedTab = .settings
+            showError("请先在「设置 → 飞书妙记互通」中完成飞书网页 OAuth 授权。")
+            return
+        }
         isPushingFeishuIds.insert(id)
         defer { isPushingFeishuIds.remove(id) }
 
         do {
             let url = try await feishuClient.pushRecordingToFeishu(recordingId: id)
-            showNotice(url.isEmpty ? "已推送至飞书妙记后台转写" : "已生成飞书妙记：\(url)")
+            showNotice(url.isEmpty ? "已推送至飞书妙记，正在后台生成说话人逐字稿与 AI 纪要…" : "已推送至飞书妙记，正在后台生成逐字稿与纪要")
         } catch {
             showError("推送到飞书妙记失败：\(error.localizedDescription)")
         }
     }
 
-    // MARK: - Deep Link & AppIntent Routing
+    // MARK: - Deep Link Routing
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "soundbean" else { return }
@@ -1901,13 +1695,7 @@ final class BeanWorkspace {
         } else if host == "feishu-connected" {
             Task { @MainActor in
                 await self.syncEngine.syncNow()
-                self.showNotice("飞书妙记账号已连接，双端现可随时同步。")
-            }
-        } else if host == "record" {
-            if url.path.contains("stop") {
-                Task { @MainActor in await self.stopBeanRecording() }
-            } else {
-                Task { @MainActor in await self.startBeanRecording() }
+                self.showNotice("飞书妙记账号已连接，双端现可自动同步逐字稿、AI 纪要与音频。")
             }
         } else if host == "tab" {
             let slug = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
@@ -1923,10 +1711,4 @@ final class BeanWorkspace {
             }
         }
     }
-
-    private static let shortTimeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
 }

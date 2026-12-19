@@ -47,27 +47,18 @@ struct SoundBeanApp: App {
                         : "安克录音豆（未连接蓝牙）")
                         .font(.headline)
 
+                    if workspace.isRecordingOnBean {
+                        Text("机身正在录音中 · 结束后自动上云")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Divider()
 
-                    let capturing = workspace.isCapturingAudio
-                    Button(capturing ? "停止当前录音/同传" : "开始录音豆录音") {
-                        Task { @MainActor in
-                            if capturing {
-                                await workspace.stopActiveCapture()
-                            } else if workspace.ble.isConnected {
-                                await workspace.startBeanRecording()
-                            } else {
-                                openWindow(id: "main")
-                                workspace.isShowingScanner = true
-                            }
-                        }
+                    Button("在当前播放处标记重点 ★") {
+                        workspace.markPlaybackHighlight()
                     }
-                    .keyboardShortcut("r", modifiers: [.command])
-
-                    Button("标记重点 ★") {
-                        workspace.markLiveHighlight()
-                    }
-                    .disabled(!workspace.isRecordingOnBean && workspace.playback.activeRecordingId == nil)
+                    .disabled(workspace.playback.activeRecordingId == nil)
 
                     Button(workspace.syncEngine.isSyncing ? "云端同步中…" : "立即同步 Railway 云端") {
                         Task { @MainActor in await workspace.syncEngine.syncNow() }
@@ -103,13 +94,10 @@ struct SoundBeanApp: App {
                 }
             }
         } label: {
-            let capturing = workspace?.isCapturingAudio == true
+            let hwRecording = workspace?.isRecordingOnBean == true
             HStack(spacing: 4) {
-                Image(systemName: capturing ? "record.circle.fill" : "waveform")
-                if capturing, let started = workspace?.recordingStartedAt {
-                    Text(started, style: .timer)
-                        .monospacedDigit()
-                } else if workspace?.ble.isConnected == true, let pct = workspace?.deviceInfo.displayBatteryPercent {
+                Image(systemName: hwRecording ? "record.circle.fill" : "waveform")
+                if workspace?.ble.isConnected == true, let pct = workspace?.deviceInfo.displayBatteryPercent {
                     Text("\(pct)%")
                         .monospacedDigit()
                 }

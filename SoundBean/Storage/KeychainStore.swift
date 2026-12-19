@@ -18,12 +18,7 @@ struct CloudSessionCredentials: Sendable, Codable, Equatable {
     }
 }
 
-struct ProviderApiKeys: Sendable, Codable, Equatable {
-    var sonioxApiKey: String = ""
-    var mossApiKey: String = ""
-}
-
-/// Thread-safe credential vault for Railway session tokens, D3200 `0B/8B` binding keys, and STT API keys.
+/// Thread-safe credential vault for Railway session tokens and D3200 `0B/8B` binding keys.
 /// - iOS: native Data Protection Keychain (`SecItem*`).
 /// - macOS: owner-only (`0600`) `.vault.json` primary store + non-interactive (`kSecUseAuthenticationUISkip`) Keychain mirror
 ///   so ad-hoc signed local rebuilds never diverge or stall on modal CDHash ACL prompts.
@@ -33,7 +28,6 @@ enum KeychainStore {
     static let defaultRailwayEndpoint = "https://soundbean-api-production.up.railway.app"
 
     private static let cloudSessionAccount = "cloud.railway.session"
-    private static let providerKeysAccount = "ai.provider.keys"
     private static let deviceAuthPrefix = "d3200.auth."
     private static let vaultLock = NSLock()
 
@@ -115,21 +109,6 @@ enum KeychainStore {
     private static func normalizedSerialKey(_ sn: String?) -> String {
         let clean = sn?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         return clean.isEmpty ? "default" : clean
-    }
-
-    // MARK: - AI Provider Keys
-
-    static func loadProviderKeys(appSupportDirectory: URL? = nil) -> ProviderApiKeys {
-        guard let data = readData(account: providerKeysAccount, appSupportDirectory: appSupportDirectory),
-              let decoded = try? JSONDecoder().decode(ProviderApiKeys.self, from: data) else {
-            return ProviderApiKeys()
-        }
-        return decoded
-    }
-
-    static func saveProviderKeys(_ keys: ProviderApiKeys, appSupportDirectory: URL? = nil) {
-        guard let data = try? JSONEncoder().encode(keys) else { return }
-        _ = writeData(data, account: providerKeysAccount, appSupportDirectory: appSupportDirectory)
     }
 
     // MARK: - Storage Backend Routing

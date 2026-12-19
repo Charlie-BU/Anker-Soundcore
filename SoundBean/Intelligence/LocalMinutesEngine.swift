@@ -11,15 +11,6 @@ struct GeneratedMinutesOutcome: Sendable, Equatable {
 /// On-device Apple Intelligence (`FoundationModels` `@Generable`) structured meeting minutes & smart title engine
 /// with a deterministic extractive fallback when Apple Intelligence is disabled or unavailable.
 enum LocalMinutesEngine {
-    static var isAppleIntelligenceAvailable: Bool {
-        #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *) {
-            return SystemLanguageModel.default.isAvailable
-        }
-        #endif
-        return false
-    }
-
     static func generate(
         from transcript: String,
         segments: [TranscriptSegment] = [],

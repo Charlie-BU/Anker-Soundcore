@@ -15,10 +15,14 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
     private(set) var currentTimeMs = 0
     private(set) var durationMs = 0
     private(set) var rate: Float = 1.0
+    var onPlaybackFailed: (@MainActor (String) -> Void)?
 
     private var localPlayer: AVAudioPlayer?
     private var remotePlayer: AVPlayer?
     private var remoteEndObserver: NSObjectProtocol?
+    private var remoteFailObserver: NSObjectProtocol?
+    private var remoteStatusObserver: NSKeyValueObservation?
+    private var remotePlayStartedAt: Date = .distantPast
     private var tickTask: Task<Void, Never>?
     private var activeTitle: String = "安克录音豆"
     private var commandsInstalled = false
@@ -41,56 +45,105 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
             return
         }
         stop()
-        activeRecordingId = recordingId
-        activeTitle = title
         configureAudioSessionIfNeeded()
         installRemoteCommandsIfNeeded()
 
-        if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
-            let playableURL = try OpusCodec.ensurePlayableURL(for: localURL)
-            let player = try AVAudioPlayer(contentsOf: playableURL)
-            player.delegate = self
-            player.enableRate = true
-            player.rate = rate
-            player.prepareToPlay()
-            localPlayer = player
-            let detectedMs = Int(player.duration * 1000)
-            durationMs = detectedMs > 0 ? detectedMs : fallbackDurationMs
-            currentTimeMs = 0
-            if autoPlay {
-                isPlaying = player.play()
-                if isPlaying { startTicker() }
-            }
-            updateNowPlaying()
-            return
-        }
-
-        if let remoteURL {
-            let item = AVPlayerItem(url: remoteURL)
-            let player = AVPlayer(playerItem: item)
-            remotePlayer = player
-            durationMs = fallbackDurationMs
-            currentTimeMs = 0
-            remoteEndObserver = NotificationCenter.default.addObserver(
-                forName: AVPlayerItem.didPlayToEndTimeNotification,
-                object: item,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleEnded()
+        do {
+            activeRecordingId = recordingId
+            activeTitle = title
+            if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
+                let playableURL = try OpusCodec.ensurePlayableURL(for: localURL)
+                // `.mp4` video containers with audio tracks play via AVPlayer; pure audio containers use low-overhead AVAudioPlayer.
+                if playableURL.pathExtension.lowercased() == "mp4", let player = try? AVAudioPlayer(contentsOf: playableURL) {
+                    startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                    return
+                } else if playableURL.pathExtension.lowercased() == "mp4" {
+                    startAVPlayer(url: playableURL, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                    return
                 }
+                let player = try AVAudioPlayer(contentsOf: playableURL)
+                startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                return
             }
-            if autoPlay {
-                player.playImmediately(atRate: rate)
-                isPlaying = true
-                startTicker()
-            }
-            updateNowPlaying()
-            return
-        }
 
-        activeRecordingId = nil
-        throw OpusCodecError.emptyInput
+            if let remoteURL {
+                startAVPlayer(url: remoteURL, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                return
+            }
+
+            throw OpusCodecError.emptyInput
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    private func startLocalAVAudioPlayer(_ player: AVAudioPlayer, fallbackDurationMs: Int, autoPlay: Bool) {
+        player.delegate = self
+        player.enableRate = true
+        player.rate = rate
+        player.prepareToPlay()
+        localPlayer = player
+        let detectedMs = Int(player.duration * 1000)
+        durationMs = detectedMs > 0 ? detectedMs : fallbackDurationMs
+        currentTimeMs = 0
+        if autoPlay {
+            isPlaying = player.play()
+            if isPlaying { startTicker() }
+        }
+        updateNowPlaying()
+    }
+
+    private func startAVPlayer(url: URL, fallbackDurationMs: Int, autoPlay: Bool) {
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        remotePlayer = player
+        durationMs = fallbackDurationMs
+        currentTimeMs = 0
+        remoteStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            guard observedItem.status == .failed else { return }
+            let message = observedItem.error?.localizedDescription ?? "音频流加载失败"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stop()
+                self.onPlaybackFailed?(message)
+            }
+        }
+        remoteEndObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleEnded()
+            }
+        }
+        remoteFailObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let msg = err ?? item.error?.localizedDescription ?? "音频流传输中断"
+                self.stop()
+                self.onPlaybackFailed?(msg)
+            }
+        }
+        if autoPlay {
+            remotePlayStartedAt = .now
+            player.playImmediately(atRate: rate)
+            isPlaying = true
+            startTicker()
+        }
+        updateNowPlaying()
+    }
+
+    func rekeyActiveRecording(from oldId: String, to newId: String) {
+        if activeRecordingId?.caseInsensitiveCompare(oldId) == .orderedSame {
+            activeRecordingId = newId.lowercased()
+        }
     }
 
     func togglePlayPause() {
@@ -125,6 +178,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
                 rp.seek(to: .zero)
                 currentTimeMs = 0
             }
+            remotePlayStartedAt = .now
             rp.playImmediately(atRate: rate)
             isPlaying = true
             startTicker()
@@ -171,10 +225,16 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         localPlayer?.delegate = nil
         localPlayer?.stop()
         localPlayer = nil
+        remoteStatusObserver?.invalidate()
+        remoteStatusObserver = nil
         remotePlayer?.pause()
         if let obs = remoteEndObserver {
             NotificationCenter.default.removeObserver(obs)
             remoteEndObserver = nil
+        }
+        if let failObs = remoteFailObserver {
+            NotificationCenter.default.removeObserver(failObs)
+            remoteFailObserver = nil
         }
         remotePlayer = nil
         isPlaying = false
@@ -220,8 +280,19 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
                     if let itemDur = rp.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
                         self.durationMs = Int(itemDur * 1000)
                     }
-                    if rp.timeControlStatus == .paused && self.isPlaying && rp.currentItem?.status == .failed {
-                        self.pause()
+                    if rp.currentItem?.status == .failed {
+                        let msg = rp.currentItem?.error?.localizedDescription ?? "音频流加载失败"
+                        self.stop()
+                        self.onPlaybackFailed?(msg)
+                        return
+                    }
+                    if self.isPlaying,
+                       Date.now.timeIntervalSince(self.remotePlayStartedAt) > 0.35,
+                       rp.timeControlStatus == .paused,
+                       rp.reasonForWaitingToPlay == nil {
+                        self.isPlaying = false
+                        self.stopTicker()
+                        self.updateNowPlaying()
                         return
                     }
                 }

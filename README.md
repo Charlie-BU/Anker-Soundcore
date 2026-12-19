@@ -12,18 +12,17 @@
 
 2. **覆盖 D3200 全量二进制协议（含 `PROTOCOL.md` 扩展指令）**
    - **设备与电量**：开放式 BLE 扫描（解决 macOS 服务过滤丢包）+ 系统已连接外设接管、录音豆与充电舱双电量环（`01/01`、`01/03`、`01/04`）、64GB 存储占用、UTC 时钟与时区校准（`01/A6`）。
-   - **实时与离线音频**：BLE 实时加密音频流（`1A/07` `realtime=1` + `1A/06` 自动切文件）、BLE 离线单文件拉取（含活跃录音 `fileId` 错位保护）、**机身双击 `0x01` 重点星标（★）解析**。
+   - **离线音频断点续传**：BLE 离线文件自动队列同步（含机身实体录音中延后保护与录音结束自动刷新入队）、`166B` 帧对齐断点续传、**机身双击 `0x01` 重点星标（★）解析**。
    - **Wi-Fi SoftAP 高速批量快传**：`1A/05` 开启设备热点（逆序 IP 解析、10 秒启动等待、`/24` 子网无损探测不占 443 端口、大小写精确匹配的 OkHttp RFC 6455 TLS WebSocket 握手 + `:32003` UDP 保活 + `1A/02` 自动关热点）。
    - **扩展协议覆盖**：查找设备/提示音开关（`10/A2`）、固件诊断日志拉取（`FF/20..27`）、恢复出厂设置（`01/B8`）以及 **BES (`BEST`) 12 步蓝牙固件 OTA 升级**（`01/BB` + `0x80..0x99` 反射 CRC-32 校验）。
 
-3. **零第三方 Swift 依赖的原生音频与端云 AI**
-   - **原生 Opus / Ogg / CAF 管线**：基于 Apple `AudioToolbox` / `AVAudioConverter` 直接解码 D3200 裸 160B Opus 帧为 16kHz PCM16，纯 Swift 封装标准 `.ogg`（供云端 S3、飞书妙记、Soniox、MOSS 使用）并零重编码直封装 `.caf` 供 `AVAudioPlayer` 秒开播放与倍速定位。
-   - **端侧离线优先 AI**：双端共享 iOS 26 / macOS 26 `SpeechAnalyzer`（远场拾音提示 + 句子毫秒级时间戳）、`TranslationSession` 离线翻译，以及 `FoundationModels` (`@Generable`) 端侧结构化会议纪要与智能标题提炼。
-   - **可选云端多语种与说话人分离**：内置 **Soniox v5**（60+ 语种实时流式 + 面对面双向同传，支持 iPhone 对面 180° 翻转直读）与 **MOSS Pro**（`moss-transcribe-diarize-pro` 多人说话人分离持久化队列 + 说话人真实姓名映射）。
+3. **零第三方 Swift 依赖的原生音频与飞书妙记优先 AI**
+   - **原生 Opus / Ogg / CAF / M4A 管线**：基于 Apple `AudioToolbox` / `AVAudioConverter` 直接解码 D3200 裸 160B Opus 帧为 16kHz PCM16，纯 Swift 封装标准 `.ogg`（供云端 S3 与飞书妙记上传使用）并按魔数嗅探容器类型，零重编码直封装 `.caf` 或直读 `.m4a` 供 `AVAudioPlayer` 秒开播放与倍速定位。
+   - **飞书妙记为主 + Apple 端侧离线兜底**：录音豆音频上云后自动推送生成飞书妙记（说话人分离逐字稿 + 智能章节纪要）；无网或未连接飞书时支持双端 iOS 26 / macOS 26 `SpeechAnalyzer` 端侧离线转写、`TranslationSession` 离线翻译，以及 `FoundationModels` (`@Generable`) 端侧结构化纪要兜底。
 
 4. **Railway 云端存储 + 飞书妙记双向互通**
-   - **云端架构**：Railway **Postgres**（单调 `revision` 增量同步、多端会话与配对邀请码、`0B/8B` 密钥保险库、飞书 OAuth 刷新）+ **Railway S3 Bucket**（`.ogg` 音频 Presigned `PUT` / HTTP `Range` `GET` 回放）。
-   - **飞书妙记桥接**：独立于硬件绑定，支持通过飞书 OpenAPI 网页 OAuth、User Token、妙记链接导入，以及 macOS 本机 `lark-cli` 一键免配置同步上云；同时支持把录音豆录音一键推送生成飞书妙记。
+   - **云端架构**：Railway **Postgres**（单调 `revision` 增量同步、多端会话与配对邀请码、`0B/8B` 密钥保险库、飞书用户 OAuth 自动续期）+ **Railway S3 Bucket**（录音豆 `.ogg` 与飞书妙记 `ffmpeg` 提取纯音频 `.m4a` 统一归档回放）。
+   - **飞书妙记桥接**：Mac 与 iPhone 100% 统一通过 Railway 飞书用户 OAuth 网页授权、User Token 或妙记链接双向互通（无需 Bot，无本机 CLI 依赖）；服务端后台自动将飞书妙记音视频提取为 faststart `.m4a` 归档至 S3，支持永久离线缓存与流式播放。
 
 ---
 
@@ -34,17 +33,17 @@ SoundBean/
 ├── project.yml                  # XcodeGen 双端工程定义 (SoundBean iOS + SoundBeanMac + SoundBeanTests)
 ├── Config/                      # Personal Team 签名与 iOS/macOS Entitlements
 ├── SoundBean/
-│   ├── Design/                  # Liquid Glass 毛玻璃材质、Palette、BeanGlyph 矢量录音豆、60fps 流式文字渐显
+│   ├── Design/                  # Liquid Glass 毛玻璃材质、Palette、BeanGlyph 矢量录音豆
 │   ├── Protocol/                # 08EE/09FF 帧协议、全量指令、ECDH + AES-256-CTR、0B/8B 鉴权、btsnoop 解析
-│   ├── Transport/               # CoreBluetooth、实时流、BLE 拉取、SoftAP WebSocket 快传、BES 固件 OTA
-│   ├── Audio/                   # AudioToolbox 原生 Opus 解码、Ogg/CAF 封装、波形分析、倍速星标播放器
-│   ├── Storage/                 # Keychain 密钥保险库、本地优先原子化录音库、Markdown/SRT 导出
+│   ├── Transport/               # CoreBluetooth、BLE 断点拉取、SoftAP WebSocket 快传、BES 固件 OTA
+│   ├── Audio/                   # AudioToolbox 原生 Opus 解码、魔数容器嗅探、Ogg/CAF 封装、倍速星标播放器
+│   ├── Storage/                 # Keychain 密钥保险库、本地优先原子化录音库、中毒缓存自愈、Markdown/SRT 导出
 │   ├── Cloud/                   # Railway 扫码配对、10 秒静默容错增量同步引擎、飞书妙记双向客户端
-│   ├── Intelligence/            # Apple SpeechAnalyzer / Translation / FoundationModels、Soniox、MOSS Pro
-│   ├── Features/                # iOS 单手悬浮玻璃坞 + macOS 三栏工作台 + 菜单栏常驻控制
-│   └── System/                  # App Intents (iPhone Action Button) + iOS Live Activity
+│   ├── Intelligence/            # Apple SpeechAnalyzer / Translation / FoundationModels 端侧离线兜底
+│   ├── Features/                # iOS 三栏悬浮玻璃坞 + macOS 三栏工作台 + 菜单栏常驻控制
+│   └── System/                  # App Intents (重点星标 / 妙记同步快捷指令)
 ├── Tests/ProtocolContracts.swift# 双模契约单测（支持 swiftc 秒级独立运行与 XCTest）
-├── server/                      # Railway Bun + Hono + Postgres + S3 + 飞书 OpenAPI 服务端
+├── server/                      # Railway Bun + Hono + ffmpeg + Postgres + S3 + 飞书 OpenAPI 服务端
 └── scripts/                     # macOS 构建、iPhone 真机安装/7天续签与特定验收脚本
 ```
 

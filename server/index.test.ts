@@ -1,8 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   app,
+  assertSafeExternalHttpsUrl,
   buildVhostEndpoint,
+  describeFeishuMediaError,
+  downloadHttpsMediaToFile,
   escapeHtml,
+  extractAudioM4aWithFfmpeg,
   extractMinuteToken,
   FEISHU_SCOPES,
   FEISHU_SIMPLE_UPLOAD_LIMIT,
@@ -10,6 +17,7 @@ import {
   isDefaultRecordingTitle,
   isValidRecordingS3Key,
   mergeNumberArrays,
+  parseFeishuDurationMs,
   parseFeishuTranscriptText,
   resolvePublicOrigin,
   safeEqualStrings,
@@ -182,5 +190,125 @@ describe("soundbean-api contracts", () => {
     expect(prepareParentNode).toBe("fldcnRootLarge");
     expect(uploadedPartBytes).toBe(largeSize);
     expect(seenSteps).toEqual(["root_meta", "prepare", "part:0", "part:1", "part:2", "part:3", "part:4", "part:5", "finish"]);
+  });
+
+  test("parseFeishuDurationMs preserves exact millisecond durations including <= 100s clips", () => {
+    expect(parseFeishuDurationMs("60000")).toBe(60_000);
+    expect(parseFeishuDurationMs("15000")).toBe(15_000);
+    expect(parseFeishuDurationMs("1061000")).toBe(1_061_000);
+    expect(parseFeishuDurationMs(0)).toBe(0);
+    expect(parseFeishuDurationMs(null)).toBe(0);
+    expect(parseFeishuDurationMs("invalid")).toBe(0);
+
+    const id = "11111111-2222-3333-4444-555555555555";
+    expect(isValidRecordingS3Key(id, `recordings/${id}/audio.m4a`)).toBe(true);
+    expect(isValidRecordingS3Key(id, `recordings/${id}/audio.mp4`)).toBe(true);
+    expect(isValidRecordingS3Key(id, `recordings/${id}/audio.mp3`)).toBe(true);
+    expect(isValidRecordingS3Key(id, `recordings/${id}/audio.aac`)).toBe(true);
+  });
+
+  test("downloadHttpsMediaToFile enforces HTTPS, blocks internal SSRF hosts/redirects, and caps maxBytes", async () => {
+    expect(() => assertSafeExternalHttpsUrl("https://localhost/a.mp4")).toThrow("media_url_unsafe_host");
+    expect(() => assertSafeExternalHttpsUrl("https://169.254.169.254/latest/meta-data")).toThrow("media_url_unsafe_host");
+    expect(() => assertSafeExternalHttpsUrl("https://postgres.railway.internal:5432/")).toThrow("media_url_unsafe_host");
+    expect(() => assertSafeExternalHttpsUrl("https://[fe80::1]/a.mp4")).toThrow("media_url_unsafe_host");
+
+    expect(describeFeishuMediaError({ message: "FEISHU_NOT_CONNECTED" }).status).toBe(403);
+    expect(describeFeishuMediaError({ feishuCode: 2091003, message: "not ready" }).status).toBe(409);
+    expect(describeFeishuMediaError({ feishuCode: 2091004, message: "deleted" }).status).toBe(404);
+    expect(describeFeishuMediaError({ feishuCode: 2091005, message: "denied" }).status).toBe(403);
+
+    const dir = await mkdtemp(join(tmpdir(), "sb-dl-test-"));
+    try {
+      const dst = join(dir, "clip.bin");
+      await expect(downloadHttpsMediaToFile("http://insecure.example/a.mp4", dst)).rejects.toThrow("media_url_must_be_https");
+
+      const ssrfRedirectFetch = (async () =>
+        new Response(null, { status: 302, headers: { location: "http://127.0.0.1:8080/secret" } })) as unknown as typeof fetch;
+      await expect(downloadHttpsMediaToFile("https://cdn.feishu.cn/start.m4a", dst, 1024, ssrfRedirectFetch)).rejects.toThrow(
+        "media_url_must_be_https"
+      );
+
+      let hops = 0;
+      const validRedirectFetch = (async () => {
+        hops += 1;
+        if (hops === 1) {
+          return new Response(null, { status: 302, headers: { location: "https://media.feishu.cn/final.m4a" } });
+        }
+        return new Response(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { status: 200 });
+      }) as unknown as typeof fetch;
+      const written = await downloadHttpsMediaToFile("https://cdn.feishu.cn/clip.m4a", dst, 1024, validRedirectFetch);
+      expect(written).toBe(8);
+      expect(hops).toBe(2);
+      const saved = await readFile(dst);
+      expect([...saved]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+      const okFetch = (async () =>
+        new Response(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { status: 200 })) as unknown as typeof fetch;
+      await expect(downloadHttpsMediaToFile("https://cdn.feishu.cn/huge.mp4", dst, 4, okFetch)).rejects.toThrow(
+        "media_exceeds_size_limit"
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("extractAudioM4aWithFfmpeg strips video from MP4 and transcodes non-AAC audio into valid faststart M4A", async () => {
+    const ffmpeg = Bun.which("ffmpeg");
+    if (!ffmpeg) return;
+    const dir = await mkdtemp(join(tmpdir(), "sb-ffmpeg-test-"));
+    try {
+      const videoMp4 = join(dir, "meeting.mp4");
+      const outCopyM4a = join(dir, "from_mp4.m4a");
+      const wavIn = join(dir, "pcm.wav");
+      const outTranscodeM4a = join(dir, "from_wav.m4a");
+
+      // 1. Synthesize a 0.6s MP4 video (H.264/MPEG4 + AAC) simulating Feishu video conference recording
+      const genMp4 = Bun.spawnSync([
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x120:d=0.6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.6",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        "-shortest",
+        videoMp4,
+      ]);
+      expect(genMp4.exitCode).toBe(0);
+
+      const copySize = await extractAudioM4aWithFfmpeg(videoMp4, outCopyM4a, ffmpeg);
+      expect(copySize).toBeGreaterThan(128);
+      const m4aHeader1 = await readFile(outCopyM4a);
+      expect(Buffer.from(m4aHeader1.subarray(4, 8)).toString("ascii")).toBe("ftyp");
+
+      // 2. Synthesize a raw PCM WAV (cannot be `-c:a copy` muxed into M4A -> exercises automatic AAC fallback)
+      const genWav = Bun.spawnSync([
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=520:duration=0.5",
+        "-c:a",
+        "pcm_s16le",
+        wavIn,
+      ]);
+      expect(genWav.exitCode).toBe(0);
+
+      const transcodeSize = await extractAudioM4aWithFfmpeg(wavIn, outTranscodeM4a, ffmpeg);
+      expect(transcodeSize).toBeGreaterThan(128);
+      const m4aHeader2 = await readFile(outTranscodeM4a);
+      expect(Buffer.from(m4aHeader2.subarray(4, 8)).toString("ascii")).toBe("ftyp");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -245,7 +245,6 @@ enum BeanButtonVariant {
     case secondary
     case subtle
     case danger
-    case recording
 }
 
 enum BeanControlSize {
@@ -323,7 +322,6 @@ struct BeanButton: View {
         case .secondary: return Palette.ink
         case .subtle: return Palette.inkSecondary
         case .danger: return Palette.danger
-        case .recording: return .white
         }
     }
 
@@ -334,14 +332,13 @@ struct BeanButton: View {
         case .secondary: return Palette.surface
         case .subtle: return Palette.canvas
         case .danger: return Palette.danger.opacity(0.10)
-        case .recording: return Palette.recording
         }
     }
 
     private var border: Color {
         guard enabled else { return Palette.hairline }
         switch variant {
-        case .primary, .recording: return .clear
+        case .primary: return .clear
         case .secondary: return Palette.hairlineStrong
         case .subtle: return Palette.hairline
         case .danger: return Palette.danger.opacity(0.28)
@@ -361,7 +358,7 @@ struct BeanButton: View {
                         .font(.system(size: size.iconSize, weight: .medium))
                 }
                 Text(title)
-                    .font(variant == .primary || variant == .recording ? size.strongFont : size.font)
+                    .font(variant == .primary ? size.strongFont : size.font)
                     .lineLimit(1)
             }
             .foregroundStyle(foreground)

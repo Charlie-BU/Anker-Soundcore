@@ -1,12 +1,22 @@
 import { Hono } from "hono";
 import { timingSafeEqual, createHash, randomBytes, randomUUID } from "node:crypto";
+import { open, stat, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // ── Pure helpers (exported for unit tests) ──────────────────────────────────
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const ALLOWED_AUDIO_EXTS = new Set(["ogg", "opus", "m4a", "wav", "caf"]);
+export const ALLOWED_AUDIO_EXTS = new Set(["ogg", "opus", "m4a", "mp3", "mp4", "aac", "wav", "caf"]);
 export const FEISHU_SIMPLE_UPLOAD_LIMIT = 20 * 1024 * 1024;
 export const FEISHU_MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+export const FEISHU_MEDIA_DOWNLOAD_LIMIT = 1536 * 1024 * 1024;
+
+export function parseFeishuDurationMs(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
+}
 
 export function isDefaultRecordingTitle(title: string): boolean {
   const t = title.trim();
@@ -46,7 +56,7 @@ export function sanitizeSpeakerAliases(
 }
 
 export function isValidRecordingS3Key(recordingId: string, key: string): boolean {
-  const re = new RegExp(`^recordings/${recordingId}/audio\\.(ogg|opus|m4a|wav|caf)$`, "i");
+  const re = new RegExp(`^recordings/${recordingId}/audio\\.(ogg|opus|m4a|mp3|mp4|aac|wav|caf)$`, "i");
   return re.test(key);
 }
 
@@ -275,6 +285,17 @@ async function getDb(): Promise<InstanceType<typeof Bun.SQL>> {
   if (!schemaReady) {
     schemaReady = (async () => {
       await dbClient!.unsafe(SCHEMA_SQL);
+      // One-time idempotent self-heal: clear legacy default `audio_format = 'ogg'` on pure Feishu Minutes without S3 audio.
+      await dbClient!`
+        UPDATE recordings
+        SET audio_format = NULL,
+            revision = nextval('sync_revision_seq'),
+            updated_at = now()
+        WHERE source = 'feishu_minutes'
+          AND audio_s3_key IS NULL
+          AND audio_format = 'ogg'
+          AND deleted_at IS NULL
+      `;
     })().catch((err) => {
       schemaReady = null;
       dbClient = null;
@@ -479,6 +500,7 @@ app.get("/health", async (c) => {
       service: "soundbean-api",
       db: "ready",
       s3: s3 ? "ready" : "unconfigured",
+      ffmpeg: Bun.which("ffmpeg") ? "ready" : "missing",
       time: new Date().toISOString(),
     });
   } catch (err: any) {
@@ -1016,35 +1038,79 @@ app.post("/v1/recordings/:id/upload-url", async (c) => {
   return c.json({ ok: true, key, ext, uploadUrl, expiresIn: 1800 });
 });
 
+export function describeFeishuMediaError(err: any): { code: string; message: string; status: 403 | 404 | 409 | 502 } {
+  const rawMsg = String(err?.message || "");
+  const fCode = Number(err?.feishuCode || 0);
+  if (rawMsg === "FEISHU_NOT_CONNECTED") {
+    return { code: "feishu_not_connected", message: "尚未在设置中连接飞书妙记账号，无法获取该妙记音频", status: 403 };
+  }
+  if (rawMsg === "FEISHU_TOKEN_EXPIRED" || rawMsg.startsWith("FEISHU_REFRESH_FAILED")) {
+    return { code: "feishu_token_expired", message: "飞书授权已过期，请在设置中重新完成飞书网页授权", status: 403 };
+  }
+  if (fCode === 2091002) {
+    return { code: "feishu_minute_not_found", message: "飞书侧未找到该妙记或无访问权限（2091002）", status: 404 };
+  }
+  if (fCode === 2091003) {
+    return { code: "feishu_minute_not_ready", message: "飞书妙记仍在转写处理中，请稍后再试（2091003）", status: 409 };
+  }
+  if (fCode === 2091004) {
+    return { code: "feishu_minute_deleted", message: "该妙记在飞书侧已被删除（2091004）", status: 404 };
+  }
+  if (fCode === 2091005) {
+    return { code: "feishu_permission_denied", message: "当前飞书账号无该妙记的音视频导出权限（2091005）", status: 403 };
+  }
+  if (/scope|permission/i.test(rawMsg)) {
+    return { code: "feishu_scope_missing", message: `飞书权限不足（${rawMsg}），请在设置中重新网页授权飞书`, status: 403 };
+  }
+  return { code: "feishu_media_unavailable", message: rawMsg || "暂时无法获取飞书妙记媒体链接", status: 502 };
+}
+
 app.get("/v1/recordings/:id/play-url", async (c) => {
   const id = c.req.param("id");
   if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
   const sql = await getDb();
-  const rows = await sql`SELECT audio_s3_key, source, feishu_minute_token FROM recordings WHERE id = ${id} AND deleted_at IS NULL LIMIT 1`;
-  if (rows.length === 0) return c.json({ ok: false, error: "not_found" }, 404);
+  const rows = await sql`
+    SELECT audio_s3_key, audio_format, source, feishu_minute_token
+    FROM recordings
+    WHERE id = ${id} AND deleted_at IS NULL
+    LIMIT 1
+  `;
+  if (rows.length === 0) {
+    return c.json({ ok: false, errorCode: "recording_not_found", error: "云端未找到该记录或已被其他设备删除" }, 404);
+  }
   const row = rows[0];
 
   if (row.audio_s3_key) {
     const s3 = getS3();
     if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
-    const playUrl = s3.presign(String(row.audio_s3_key), { method: "GET", expiresIn: 3600 });
-    return c.json({ ok: true, source: "s3", playUrl, expiresIn: 3600 });
+    const key = String(row.audio_s3_key);
+    const extFromKey = key.split(".").pop()?.toLowerCase() || "";
+    const fmt = ALLOWED_AUDIO_EXTS.has(String(row.audio_format || "").toLowerCase())
+      ? String(row.audio_format).toLowerCase()
+      : (ALLOWED_AUDIO_EXTS.has(extFromKey) ? extFromKey : "ogg");
+    const playUrl = s3.presign(key, { method: "GET", expiresIn: 3600 });
+    return c.json({ ok: true, source: "s3", format: fmt, playUrl, expiresIn: 3600 });
   }
 
   if (row.feishu_minute_token) {
+    const minuteToken = String(row.feishu_minute_token);
+    enqueueFeishuMediaArchive(id, minuteToken);
     try {
       const { token } = await getValidFeishuToken();
-      const media = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(row.feishu_minute_token)}/media`, token);
-      const downloadUrl = media?.download_url;
-      if (downloadUrl) {
-        return c.json({ ok: true, source: "feishu", playUrl: downloadUrl, expiresIn: 1800 });
+      const media = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/media`, token);
+      const downloadUrl = typeof media?.download_url === "string" ? media.download_url.trim() : "";
+      if (!downloadUrl) {
+        return c.json({ ok: false, errorCode: "feishu_media_unavailable", error: "飞书妙记暂未返回有效音频流链接" }, 502);
       }
+      assertSafeExternalHttpsUrl(downloadUrl);
+      return c.json({ ok: true, source: "feishu", format: "mp4", playUrl: downloadUrl, expiresIn: 1800 });
     } catch (err: any) {
-      return c.json({ ok: false, error: err?.message || "feishu_media_unavailable", feishuCode: err?.feishuCode }, 403);
+      const mapped = describeFeishuMediaError(err);
+      return c.json({ ok: false, errorCode: mapped.code, error: mapped.message, feishuCode: err?.feishuCode }, mapped.status);
     }
   }
 
-  return c.json({ ok: false, error: "audio_not_uploaded" }, 404);
+  return c.json({ ok: false, errorCode: "audio_not_uploaded", error: "该录音尚未完成云端音频上传" }, 404);
 });
 
 // ── Feishu Minutes Integration Endpoints ────────────────────────────────────
@@ -1180,9 +1246,7 @@ async function fetchAndIngestOneMinute(
     ? Number(minute.create_time)
     : Number(minute.create_time || 0) * 1000;
   const recordedAt = createTimeMs > 0 ? new Date(createTimeMs) : new Date();
-  const durationMs = Number(minute.duration || 0) > 100000
-    ? Number(minute.duration)
-    : Number(minute.duration || 0) * 1000;
+  const durationMs = parseFeishuDurationMs(minute.duration);
 
   const aiDigest: Record<string, unknown> | null =
     artifacts.summary || artifacts.todos || artifacts.chapters || artifacts.keywords
@@ -1229,7 +1293,11 @@ async function fetchAndIngestOneMinute(
     const hasNewTranscript = parsed.fullText.trim().length > 0 && parsed.fullText.trim() !== prevTranscript;
     const hasNewDigest = aiDigest !== null && digestSig(aiDigest) !== digestSig(prevDigest);
     const hasNewTitle = resolvedTitle !== prevTitle;
-    if (!hasNewTranscript && !hasNewDigest && !hasNewTitle) {
+    const hasFixedDuration = durationMs > 0 && durationMs !== Number(existingRow.duration_ms || 0);
+    if (!hasNewTranscript && !hasNewDigest && !hasNewTitle && !hasFixedDuration) {
+      if (String(existingRow.source) === "feishu_minutes" && !existingRow.audio_s3_key && minuteToken) {
+        enqueueFeishuMediaArchive(String(existingRow.id), minuteToken);
+      }
       return formatRecordingRow(existingRow);
     }
   }
@@ -1247,6 +1315,9 @@ async function fetchAndIngestOneMinute(
     aiDigest,
     sttProvider: parsed.fullText || parsed.segments.length > 0 ? "feishu" : undefined,
   });
+  if (String(row.source) === "feishu_minutes" && !row.audio_s3_key && minuteToken) {
+    enqueueFeishuMediaArchive(String(row.id), minuteToken);
+  }
   return formatRecordingRow(row);
 }
 
@@ -1615,6 +1686,300 @@ function triggerAutoPushToFeishuIfConnected(recordingId: string) {
     });
 }
 
+// ── Background Feishu Media -> ffmpeg Audio-Only M4A -> Railway S3 Archiver ─
+
+const queuedFeishuArchiveIds = new Set<string>();
+const feishuArchiveCooldownUntil = new Map<string, number>();
+let feishuArchiveQueueTail: Promise<void> = Promise.resolve();
+
+async function runFfmpegCommand(args: string[], timeoutMs = 300_000): Promise<{ code: number; stderr: string }> {
+  const proc = Bun.spawn(args, {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {}
+  }, timeoutMs);
+  try {
+    const [code, stderrText] = await Promise.all([
+      proc.exited,
+      new Response(proc.stderr).text().catch(() => ""),
+    ]);
+    if (timedOut) {
+      return { code: -1, stderr: "ffmpeg_timeout" };
+    }
+    return { code, stderr: stderrText.trim() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Extracts pure audio from any Feishu video/audio file (`.mp4`, `.m4a`, `.mp3`, `.wav`, `.ogg`)
+ * into a fast-start `.m4a` (`ftyp`) container:
+ * 1. Tries zero-reencode stream copy (`-vn -map 0:a:0 -c:a copy -movflags +faststart`) for instant AAC extraction.
+ * 2. Falls back to clean mono 24kHz 64kbps AAC (`-c:a aac -b:a 64k`) when input codec is non-AAC.
+ */
+export async function extractAudioM4aWithFfmpeg(
+  sourcePath: string,
+  destM4aPath: string,
+  ffmpegBin: string = Bun.which("ffmpeg") || "ffmpeg"
+): Promise<number> {
+  const copyAttempt = await runFfmpegCommand([
+    ffmpegBin,
+    "-y",
+    "-nostdin",
+    "-loglevel",
+    "error",
+    "-i",
+    sourcePath,
+    "-vn",
+    "-map",
+    "0:a:0",
+    "-c:a",
+    "copy",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "ipod",
+    destM4aPath,
+  ]);
+  if (copyAttempt.code === 0) {
+    const info = await stat(destM4aPath).catch(() => null);
+    if (info && info.size >= 128) {
+      return info.size;
+    }
+  }
+
+  await unlink(destM4aPath).catch(() => {});
+  const transcodeAttempt = await runFfmpegCommand([
+    ffmpegBin,
+    "-y",
+    "-nostdin",
+    "-loglevel",
+    "error",
+    "-i",
+    sourcePath,
+    "-vn",
+    "-map",
+    "0:a:0",
+    "-ac",
+    "1",
+    "-ar",
+    "24000",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "64k",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "ipod",
+    destM4aPath,
+  ]);
+  const info = await stat(destM4aPath).catch(() => null);
+  if (transcodeAttempt.code !== 0 || !info || info.size < 128) {
+    throw new Error(`ffmpeg_extract_failed: ${transcodeAttempt.stderr || copyAttempt.stderr || transcodeAttempt.code}`);
+  }
+  return info.size;
+}
+
+export function assertSafeExternalHttpsUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:") {
+    throw new Error("media_url_must_be_https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("media_url_unsafe_host");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "::1" ||
+    host === "::" ||
+    host.startsWith("fe80:") ||
+    host.startsWith("fc") ||
+    host.startsWith("fd") ||
+    host.startsWith("::ffff:127.") ||
+    host.startsWith("::ffff:10.") ||
+    host.startsWith("::ffff:192.168.") ||
+    host.startsWith("::ffff:169.254.")
+  ) {
+    throw new Error("media_url_unsafe_host");
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    ) {
+      throw new Error("media_url_unsafe_host");
+    }
+  }
+  return parsed;
+}
+
+export async function downloadHttpsMediaToFile(
+  mediaUrl: string,
+  destPath: string,
+  maxBytes: number = FEISHU_MEDIA_DOWNLOAD_LIMIT,
+  fetchImpl: typeof fetch = fetch
+): Promise<number> {
+  let currentUrl = assertSafeExternalHttpsUrl(mediaUrl).toString();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 600_000);
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      const candidate = await fetchImpl(currentUrl, { signal: controller.signal, redirect: "manual" });
+      if (candidate.status >= 300 && candidate.status < 400) {
+        const loc = candidate.headers.get("location");
+        await candidate.body?.cancel().catch(() => {});
+        if (!loc || hop === 5) {
+          throw new Error("media_redirect_invalid");
+        }
+        currentUrl = assertSafeExternalHttpsUrl(new URL(loc, currentUrl).toString()).toString();
+        continue;
+      }
+      res = candidate;
+      break;
+    }
+    if (!res || !res.ok || !res.body) {
+      throw new Error(`media_download_http_${res?.status ?? 0}`);
+    }
+    const declaredLen = Number(res.headers.get("content-length") || 0);
+    if (declaredLen > maxBytes) {
+      throw new Error("media_exceeds_size_limit");
+    }
+    fh = await open(destPath, "w");
+    const reader = res.body.getReader();
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error("media_exceeds_size_limit");
+        }
+        await fh.write(value);
+      }
+    }
+    if (total <= 0) {
+      throw new Error("media_download_empty");
+    }
+    return total;
+  } finally {
+    clearTimeout(timeout);
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function archiveFeishuMinuteAudioToS3Core(recordingId: string, minuteToken: string): Promise<boolean> {
+  const s3 = getS3();
+  if (!s3 || !Bun.which("ffmpeg")) return false;
+
+  const sql = await getDb();
+  const rows = await sql`
+    SELECT id, audio_s3_key, deleted_at
+    FROM recordings
+    WHERE id = ${recordingId}
+    LIMIT 1
+  `;
+  if (rows.length === 0 || rows[0]?.deleted_at || rows[0]?.audio_s3_key) {
+    return false;
+  }
+
+  const { token } = await getValidFeishuToken();
+  const media = await feishuFetch(`/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/media`, token);
+  const downloadUrl = typeof media?.download_url === "string" ? media.download_url.trim() : "";
+  if (!downloadUrl) {
+    throw new Error("feishu_media_url_missing");
+  }
+
+  const uid = `${recordingId}-${randomBytes(4).toString("hex")}`;
+  const tmpIn = join(tmpdir(), `sb-feishu-in-${uid}.bin`);
+  const tmpOut = join(tmpdir(), `sb-feishu-out-${uid}.m4a`);
+
+  try {
+    await downloadHttpsMediaToFile(downloadUrl, tmpIn);
+    const m4aBytes = await extractAudioM4aWithFfmpeg(tmpIn, tmpOut);
+
+    const key = `recordings/${recordingId}/audio.m4a`;
+    await s3.write(key, Bun.file(tmpOut), { type: "audio/mp4" });
+
+    const updated = await sql`
+      UPDATE recordings
+      SET audio_s3_key = ${key},
+          audio_format = 'm4a',
+          size_bytes = ${m4aBytes},
+          revision = nextval('sync_revision_seq'),
+          updated_at = now()
+      WHERE id = ${recordingId}
+        AND deleted_at IS NULL
+        AND audio_s3_key IS NULL
+      RETURNING id
+    `;
+    if (updated.length === 0) {
+      // Recording was deleted or concurrently archived while ffmpeg ran; avoid leaking orphan S3 object.
+      const check = await sql`SELECT audio_s3_key FROM recordings WHERE id = ${recordingId} AND deleted_at IS NULL LIMIT 1`;
+      if (check.length === 0 || check[0]?.audio_s3_key !== key) {
+        await s3.delete(key).catch(() => {});
+      }
+      return false;
+    }
+    feishuArchiveCooldownUntil.delete(recordingId);
+    return true;
+  } finally {
+    await unlink(tmpIn).catch(() => {});
+    await unlink(tmpOut).catch(() => {});
+  }
+}
+
+function enqueueFeishuMediaArchive(recordingId: string, minuteToken: string) {
+  if (!recordingId || !minuteToken) return;
+  if (queuedFeishuArchiveIds.has(recordingId)) return;
+  const cooldown = feishuArchiveCooldownUntil.get(recordingId) || 0;
+  if (cooldown > Date.now()) return;
+
+  queuedFeishuArchiveIds.add(recordingId);
+  feishuArchiveQueueTail = feishuArchiveQueueTail
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await archiveFeishuMinuteAudioToS3Core(recordingId, minuteToken);
+      } catch (err: any) {
+        const fCode = Number(err?.feishuCode || 0);
+        const isPermanentUnexportable = fCode === 2091002 || fCode === 2091004 || fCode === 2091005;
+        const cooldownMs = isPermanentUnexportable ? 24 * 60 * 60 * 1000 : 15 * 60 * 1000;
+        feishuArchiveCooldownUntil.set(recordingId, Date.now() + cooldownMs);
+        if (err?.message !== "FEISHU_NOT_CONNECTED") {
+          console.warn(`[soundbean-api] archive Feishu media failed for ${recordingId}:`, err?.message || err);
+        }
+      } finally {
+        queuedFeishuArchiveIds.delete(recordingId);
+      }
+    });
+}
+
 app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
   const id = c.req.param("id");
   if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
@@ -1658,6 +2023,33 @@ if (import.meta.main) {
         if (row.id && row.feishu_minute_token) {
           scheduleFeishuArtifactPoll(String(row.id), String(row.feishu_minute_token));
         }
+      }
+
+      // Prune expired failure cooldowns and backfill audio-only `.m4a` into Railway S3 without starving older minutes.
+      const now = Date.now();
+      for (const [recId, until] of feishuArchiveCooldownUntil.entries()) {
+        if (until <= now) feishuArchiveCooldownUntil.delete(recId);
+      }
+      const unarchived = await sql`
+        SELECT id, feishu_minute_token
+        FROM recordings
+        WHERE source = 'feishu_minutes'
+          AND audio_s3_key IS NULL
+          AND feishu_minute_token IS NOT NULL
+          AND deleted_at IS NULL
+        ORDER BY recorded_at DESC
+        LIMIT 500
+      `;
+      let enqueued = 0;
+      for (const row of unarchived) {
+        const recId = String(row.id || "");
+        const tk = String(row.feishu_minute_token || "");
+        if (!recId || !tk) continue;
+        if (queuedFeishuArchiveIds.has(recId)) continue;
+        if ((feishuArchiveCooldownUntil.get(recId) || 0) > now) continue;
+        enqueueFeishuMediaArchive(recId, tk);
+        enqueued += 1;
+        if (enqueued >= 3) break;
       }
     } catch {}
   }, 60_000);

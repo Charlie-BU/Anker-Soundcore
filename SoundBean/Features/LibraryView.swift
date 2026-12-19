@@ -27,6 +27,12 @@ struct LibraryView: View {
         guard filter == .all || filter == .inCloud else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return workspace.store.recordings.filter { rec in
+            if filter == .all && workspace.isRepresentedByUnpulledBeanFile(rec) {
+                return false
+            }
+            if filter == .inCloud && rec.syncStatus != .synced {
+                return false
+            }
             guard !query.isEmpty else { return true }
             return rec.title.localizedCaseInsensitiveContains(query)
                 || rec.displayTranscriptText.localizedCaseInsensitiveContains(query)
@@ -216,10 +222,14 @@ struct LibraryView: View {
                             .frame(width: 7.5, height: 7.5)
                     }
                     if workspace.ble.isConnected {
-                        Text("豆 \(workspace.deviceInfo.displayBatteryPercent)%\(workspace.deviceInfo.boxBattery.map { " · 舱 \($0)%" } ?? "") · \(workspace.deviceInfo.freeStorageLabel)")
-                            .font(Typo.sublabel.monospacedDigit())
-                            .foregroundStyle(Palette.inkSecondary)
-                            .lineLimit(1)
+                        Text(
+                            workspace.isRecordingOnBean
+                                ? "机身正在录音中 · 结束后自动同步上云"
+                                : "豆 \(workspace.deviceInfo.displayBatteryPercent)%\(workspace.deviceInfo.boxBattery.map { " · 舱 \($0)%" } ?? "") · \(workspace.deviceInfo.freeStorageLabel)"
+                        )
+                        .font(Typo.sublabel.monospacedDigit())
+                        .foregroundStyle(workspace.isRecordingOnBean ? Palette.recording : Palette.inkSecondary)
+                        .lineLimit(1)
                     } else if workspace.isSoftApSessionActive {
                         Text("蓝牙暂挂以释放 2.4GHz 射频 · 完成后自动恢复")
                             .font(Typo.sublabel)
@@ -259,18 +269,19 @@ struct LibraryView: View {
                 }
             }
 
+            // Only shown when firmware genuinely rejected a command with 0xFF (`authStatus == .needsBinding`).
             if workspace.ble.isConnected && workspace.authStatus == .needsBinding {
                 HStack(spacing: 10) {
                     Image(systemName: "key.fill")
                         .font(Typo.sublabel)
                         .foregroundStyle(Palette.warning)
-                    Text("需完成一次 0B/8B 独立绑定以解锁音频导出")
+                    Text("该录音豆固件要求完成一次绑定确认，发起后轻按机身按键即可解锁导出")
                         .font(Typo.sublabel)
                         .foregroundStyle(Palette.inkSecondary)
                         .lineLimit(2)
                     Spacer(minLength: 6)
-                    BeanButton(title: "立即绑定", variant: .primary, size: .compact) {
-                        Task { @MainActor in await workspace.performStandaloneHardwareBind() }
+                    BeanButton(title: "前往绑定", variant: .primary, size: .compact) {
+                        workspace.selectedTab = .device
                     }
                 }
                 .padding(.horizontal, 12)
@@ -322,12 +333,13 @@ struct LibraryView: View {
     }
 
     private var filterTabsBar: some View {
-        BeanSegmentedTabs(
+        let syncedCount = workspace.store.recordings.filter { $0.syncStatus == .synced }.count
+        return BeanSegmentedTabs(
             selection: $filter,
             segments: [
-                .init(value: .all, title: "全部", count: workspace.unpulledDeviceFiles.count + workspace.store.recordings.count),
+                .init(value: .all, title: "全部", count: workspace.deduplicatedAllLibraryCount),
                 .init(value: .onBean, title: "仅在录音豆", count: workspace.unpulledDeviceFiles.count),
-                .init(value: .inCloud, title: "已上云", count: workspace.store.recordings.count),
+                .init(value: .inCloud, title: "已上云", count: syncedCount),
             ],
             expandEqually: true
         )
@@ -452,19 +464,21 @@ struct LibraryView: View {
     private func recordingRow(_ item: RecordingItem) -> some View {
         let isSelected = workspace.selectedRecordingId == item.id
         let isFeishuProcessing = workspace.syncEngine.isAwaitingFeishuArtifacts(item) && !item.hasTranscript
-        let isTranscribing = workspace.isTranscribingIds.contains(item.id)
-            || workspace.mossQueue.jobsByRecordingId[item.id] != nil
-            || isFeishuProcessing
+        let isTranscribing = workspace.isTranscribingIds.contains(item.id) || isFeishuProcessing
         let previewText: String = {
             if isFeishuProcessing {
-                return "已推至飞书妙记，正在后台生成说话人逐字稿与 AI 纪要…"
+                return "飞书妙记生成中：正在后台提取说话人逐字稿与 AI 纪要…"
             }
             if isTranscribing {
-                return workspace.mossQueue.jobsByRecordingId[item.id]?.stage ?? "正在转写并提炼结构化纪要…"
+                return "正在使用端侧离线引擎转写并提炼纪要…"
             }
             if let summary = item.aiDigest?.summary, !summary.isEmpty { return summary }
             if !item.transcriptText.isEmpty { return item.displayTranscriptText.replacingOccurrences(of: "\n", with: " ") }
-            return "云端录音已就绪 · 点击播放与查看纪要"
+            let storagePrefix = item.syncStatus == .synced ? "音频已上云" : "音频待同步上云"
+            if !workspace.syncEngine.feishuStatus.connected {
+                return "\(storagePrefix) · 请在设置中连接飞书妙记以生成说话人逐字稿与 AI 纪要"
+            }
+            return "\(storagePrefix) · 点击播放或推至飞书妙记生成纪要"
         }()
         let canDeleteFromBean = workspace.isRecordingDeletableFromBean(item)
 
@@ -546,22 +560,22 @@ struct LibraryView: View {
             Button("播放 / 暂停", systemImage: "play.fill") {
                 Task { @MainActor in await workspace.togglePlayback(for: item) }
             }
-            Button("端侧离线转写", systemImage: "waveform.badge.mic") {
-                Task { @MainActor in await workspace.transcribeRecording(item.id, overrideProvider: .apple) }
+            if item.source == .d3200 {
+                Button(
+                    workspace.syncEngine.feishuStatus.connected ? "推送到飞书妙记" : "连接飞书妙记（前往设置）",
+                    systemImage: "sparkles.rectangle.stack"
+                ) {
+                    Task { @MainActor in await workspace.pushRecordingToFeishu(item.id) }
+                }
             }
-            Button("提炼 AI 纪要", systemImage: "sparkles") {
-                Task { @MainActor in await workspace.generateMinutes(for: item.id) }
-            }
-            .disabled(!item.hasTranscript)
             Button("复制 Markdown 纪要", systemImage: "doc.on.doc") {
                 copyToPasteboard(RecordingStore.exportMarkdown(for: item))
                 workspace.showNotice("已复制 Markdown 纪要")
             }
-            if item.source == .d3200 {
-                Button("推送到飞书妙记", systemImage: "paperplane") {
-                    Task { @MainActor in await workspace.pushRecordingToFeishu(item.id) }
-                }
+            Button("Apple 端侧离线兜底转写", systemImage: "waveform.badge.mic") {
+                Task { @MainActor in await workspace.transcribeRecording(item.id) }
             }
+            .disabled(item.feishuMinuteToken != nil && item.hasTranscript)
             Divider()
             Button("删除云端记录", systemImage: "trash", role: .destructive) {
                 pendingDeleteCloudId = item.id

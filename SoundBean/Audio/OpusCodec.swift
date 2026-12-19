@@ -5,6 +5,7 @@ import Foundation
 enum OpusCodecError: LocalizedError {
     case formatUnavailable
     case emptyInput
+    case unsupportedContainer
     case cafCreateFailed(OSStatus)
     case cafWriteFailed(OSStatus)
 
@@ -12,6 +13,7 @@ enum OpusCodecError: LocalizedError {
         switch self {
         case .formatUnavailable: return "无法初始化系统 Opus 音频编解码器"
         case .emptyInput: return "音频数据为空"
+        case .unsupportedContainer: return "音频文件格式损坏或非有效 Opus 容器，请清除缓存后重新同步"
         case .cafCreateFailed(let st): return "创建 CAF 音频容器失败（\(st)）"
         case .cafWriteFailed(let st): return "写入 CAF 音频帧失败（\(st)）"
         }
@@ -89,47 +91,82 @@ enum OpusCodec {
         }
     }
 
+    private static let nativeAppleAudioExtensions: Set<String> = ["caf", "wav", "m4a", "mp3", "mp4", "aac"]
+
     /// Ensures a playable local audio file URL for `AVAudioPlayer` / `SpeechAnalyzer`.
-    /// Converts raw D3200 `.opus` or `.ogg` (`OggS`) into a cached zero-reencode `.caf` sibling.
+    /// - Natively playable Apple containers (`.m4a`, `.mp4`, `.mp3`, `.aac`, `.wav`, `.caf`) are returned directly by magic header
+    ///   (and rescued to their true extension if previously misnamed as `.ogg`, preventing static noise!).
+    /// - Valid `OggS` Opus streams and raw D3200 `.opus` streams are wrapped into a cached zero-reencode `.caf` sibling.
     static func ensurePlayableURL(for sourceURL: URL) throws -> URL {
         let ext = sourceURL.pathExtension.lowercased()
-        if ["caf", "wav", "m4a", "mp3", "mp4", "aac"].contains(ext) {
-            return sourceURL
+        guard let head = OggOpusMuxer.readFileMagic(at: sourceURL), !head.isEmpty else {
+            throw OpusCodecError.emptyInput
         }
-        let raw = try Data(contentsOf: sourceURL)
-        guard !raw.isEmpty else { throw OpusCodecError.emptyInput }
-        if OggOpusMuxer.isCAF(raw) || OggOpusMuxer.isWAV(raw) {
+        let magicExt = OggOpusMuxer.detectContainerExtension(head)
+
+        if let magicExt, nativeAppleAudioExtensions.contains(magicExt) {
+            if ext == magicExt {
+                return sourceURL
+            }
+            // Rescue a native container (e.g. Feishu `.m4a`/`.mp4`) that was saved under `.ogg`, and purge any poisoned `.caf`.
+            let stem = sourceURL.deletingPathExtension()
+            if magicExt != "caf" {
+                try? FileManager.default.removeItem(at: stem.appendingPathExtension("caf"))
+            }
+            let targetURL = stem.appendingPathExtension(magicExt)
+            if !FileManager.default.fileExists(atPath: targetURL.path) {
+                try FileManager.default.copyItem(at: sourceURL, to: targetURL)
+            }
+            return targetURL
+        }
+
+        if nativeAppleAudioExtensions.contains(ext) && magicExt == nil {
             return sourceURL
         }
 
         let cafURL = sourceURL.deletingPathExtension().appendingPathExtension("caf")
-        if FileManager.default.fileExists(atPath: cafURL.path) {
-            let srcDate = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let cafValues = try? cafURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            if let cafDate = cafValues?.contentModificationDate,
-               let cafSize = cafValues?.fileSize,
-               cafDate >= srcDate && cafSize > 64 {
-                return cafURL
+        if magicExt == "ogg" || ext == "opus" {
+            if FileManager.default.fileExists(atPath: cafURL.path) {
+                let srcDate = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let cafValues = try? cafURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                if let cafDate = cafValues?.contentModificationDate,
+                   let cafSize = cafValues?.fileSize,
+                   cafDate >= srcDate && cafSize > 64 {
+                    return cafURL
+                }
             }
+            let raw = try Data(contentsOf: sourceURL)
+            guard !raw.isEmpty else { throw OpusCodecError.emptyInput }
+            let packets: [Data]
+            if OggOpusMuxer.isOgg(raw) {
+                packets = OggOpusMuxer.demuxPackets(raw)
+            } else if ext == "opus" {
+                packets = OggOpusMuxer.splitRawD3200Frames(raw)
+            } else {
+                throw OpusCodecError.unsupportedContainer
+            }
+            try writePlayableCAF(packets: packets, to: cafURL)
+            return cafURL
         }
 
-        let packets = OggOpusMuxer.isOgg(raw)
-            ? OggOpusMuxer.demuxPackets(raw)
-            : OggOpusMuxer.splitRawD3200Frames(raw)
-        try writePlayableCAF(packets: packets, to: cafURL)
-        return cafURL
+        throw OpusCodecError.unsupportedContainer
     }
 
-    /// Ensures a canonical `.ogg` (`OggS`) sibling exists for cloud upload / Soniox / MOSS / Feishu Minutes.
+    /// Ensures a canonical `.ogg` (`OggS`) sibling exists for D3200 raw `.opus` cloud upload.
+    /// Native containers (`.m4a`, `.mp4`, `.wav`, `.caf`, `.mp3`, `.aac`) are returned untouched.
     static func ensureOggURL(for sourceURL: URL) throws -> URL {
-        if sourceURL.pathExtension.lowercased() == "ogg" && FileManager.default.fileExists(atPath: sourceURL.path) {
-            return sourceURL
+        guard let head = OggOpusMuxer.readFileMagic(at: sourceURL), !head.isEmpty else {
+            throw OpusCodecError.emptyInput
+        }
+        if let magicExt = OggOpusMuxer.detectContainerExtension(head) {
+            if magicExt == "ogg" || nativeAppleAudioExtensions.contains(magicExt) {
+                return sourceURL
+            }
+        }
+        guard sourceURL.pathExtension.lowercased() == "opus" else {
+            throw OpusCodecError.unsupportedContainer
         }
         let raw = try Data(contentsOf: sourceURL)
-        guard !raw.isEmpty else { throw OpusCodecError.emptyInput }
-        if OggOpusMuxer.isOgg(raw) {
-            return sourceURL
-        }
         let oggURL = sourceURL.deletingPathExtension().appendingPathExtension("ogg")
         let muxed = OggOpusMuxer.muxRawFrames(raw)
         try muxed.write(to: oggURL, options: .atomic)
@@ -138,10 +175,13 @@ enum OpusCodec {
 
     /// Decodes Opus packets (or raw D3200 `.opus` / `.ogg` bytes) to 16-bit signed mono PCM (`pcm_s16le`).
     static func decodeToPCM16(_ sourceData: Data, sampleRate: Double = 16_000) throws -> Data {
-        let packets = OggOpusMuxer.isOgg(sourceData)
-            ? OggOpusMuxer.demuxPackets(sourceData)
-            : OggOpusMuxer.splitRawD3200Frames(sourceData)
-        return try decodePacketsToPCM16(packets, sampleRate: sampleRate)
+        if OggOpusMuxer.isOgg(sourceData) {
+            return try decodePacketsToPCM16(OggOpusMuxer.demuxPackets(sourceData), sampleRate: sampleRate)
+        }
+        if OggOpusMuxer.detectContainerExtension(sourceData) != nil {
+            throw OpusCodecError.unsupportedContainer
+        }
+        return try decodePacketsToPCM16(OggOpusMuxer.splitRawD3200Frames(sourceData), sampleRate: sampleRate)
     }
 
     static func decodePacketsToPCM16(_ packets: [Data], sampleRate: Double = 16_000) throws -> Data {
@@ -158,7 +198,7 @@ enum OpusCodec {
     }
 }
 
-/// Stateful per-stream Opus -> 16-bit PCM mono decoder for live BLE realtime ASR (`AppleSpeechEngine` / `SonioxEngine`).
+/// Stateful per-stream Opus -> 16-bit PCM mono decoder for D3200 48kHz Opus packets.
 final class StreamingOpusDecoder {
     private let opusFormat: AVAudioFormat
     private let pcmFormat: AVAudioFormat

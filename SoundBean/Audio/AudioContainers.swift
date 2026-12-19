@@ -30,6 +30,47 @@ enum OggOpusMuxer {
             && data[s + 8] == 0x57 && data[s + 9] == 0x41 && data[s + 10] == 0x56 && data[s + 11] == 0x45
     }
 
+    /// Reads up to `maxBytes` from the head of a local file without loading multi-megabyte media into memory.
+    static func readFileMagic(at url: URL, maxBytes: Int = 32) -> Data? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        return try? fh.read(upToCount: maxBytes)
+    }
+
+    /// Sniffs actual media container extension from leading magic bytes (`ogg`, `caf`, `wav`, `m4a`, `mp4`, `mp3`, `aac`),
+    /// returning `nil` for headerless raw streams (such as D3200 raw 160B `.opus` slices) or unrecognized data.
+    static func detectContainerExtension(_ data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        if isOgg(data) { return "ogg" }
+        if isCAF(data) { return "caf" }
+        if isWAV(data) { return "wav" }
+
+        let s = data.startIndex
+        // ISO Base Media File Format (`....ftyp<brand>`) used by Feishu `.m4a` and `.mp4`
+        if data.count >= 12,
+           data[s + 4] == 0x66, data[s + 5] == 0x74, data[s + 6] == 0x79, data[s + 7] == 0x70 {
+            let brand = String(decoding: data[(s + 8)..<(s + 12)], as: UTF8.self).uppercased()
+            if brand.hasPrefix("M4A") || brand.hasPrefix("M4B") {
+                return "m4a"
+            }
+            return "mp4"
+        }
+
+        // ID3v2-tagged MP3
+        if data[s] == 0x49 && data[s + 1] == 0x44 && data[s + 2] == 0x33 {
+            return "mp3"
+        }
+
+        // Raw ADTS AAC vs MPEG audio frame sync
+        if data[s] == 0xFF && (data[s + 1] & 0xF6) == 0xF0 {
+            return "aac"
+        }
+        if data[s] == 0xFF && (data[s + 1] & 0xE0) == 0xE0 {
+            return "mp3"
+        }
+        return nil
+    }
+
     /// Splits concatenated 160-byte D3200 raw Opus frames and strips trailing `0x00` padding per frame.
     static func splitRawD3200Frames(_ raw: Data) -> [Data] {
         guard !raw.isEmpty else { return [] }

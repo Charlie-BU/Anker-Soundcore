@@ -16,7 +16,6 @@ enum ProtocolContractChecks {
         try checkAdvertisementAndWifiIp()
         try checkEcdhAesCtrAndAuth0B8B()
         try checkBtsnoopExtraction()
-        try checkStreamRevealTracker()
         try checkOggOpusAndNativeCafAudio()
         try checkSoftApWebSocketAndBesOta()
         try checkStorageMergeAndCloudContracts()
@@ -310,18 +309,6 @@ enum ProtocolContractChecks {
         try expect(extracted.bindingKey == DeviceCrypto.deriveBindingKey(sharedSecret: secret32), "Derived 32B bindingKey")
     }
 
-    static func checkStreamRevealTracker() throws {
-        let tracker = StreamRevealTracker()
-        let t0: TimeInterval = 100.0
-        let spans1 = tracker.update(to: "今天下午我们讨论安克", now: t0)
-        try expect(!spans1.isEmpty, "Initial streaming update emits fade spans")
-
-        // Volatile CJK suffix replacement after t0 + 0.4s (first prefix already settled!)
-        let spans2 = tracker.update(to: "今天下午我们讨论安克录音豆架构", now: t0 + 0.40)
-        let prefixBytes = "今天下午我们讨论安克".utf8.count
-        try expect(spans2.allSatisfy { $0.utf8Start >= prefixBytes }, "Already-settled CJK prefix must NOT re-fade on suffix update")
-    }
-
     static func checkOggOpusAndNativeCafAudio() throws {
         // Synthesize 10 frames (200ms) of 48kHz mono Opus, pad each to D3200 160B frame layout, mux to Ogg, demux, write CAF, decode PCM16
         let pcm48Fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
@@ -386,6 +373,51 @@ enum ProtocolContractChecks {
 
         let pcm16 = try OpusCodec.decodeToPCM16(ogg, sampleRate: 16_000)
         try expect(pcm16.count >= 2_000, "Opus -> 16kHz PCM16 decoded bytes: \(pcm16.count)")
+
+        // Magic-byte container detection & anti-static-noise guard for misnamed Feishu M4A/MP4 or error payloads
+        try expect(OggOpusMuxer.detectContainerExtension(Data("OggS\u{00}\u{02}".utf8)) == "ogg", "Magic detects OggS -> ogg")
+        try expect(OggOpusMuxer.detectContainerExtension(Data("caff\u{00}\u{01}".utf8)) == "caf", "Magic detects caff -> caf")
+        try expect(OggOpusMuxer.detectContainerExtension(Data("RIFF\u{24}\u{00}\u{00}\u{00}WAVE".utf8)) == "wav", "Magic detects RIFF..WAVE -> wav")
+        try expect(OggOpusMuxer.detectContainerExtension(Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])) == "m4a", "Magic detects ftypM4A -> m4a")
+        try expect(OggOpusMuxer.detectContainerExtension(Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])) == "mp4", "Magic detects ftypisom -> mp4")
+        try expect(OggOpusMuxer.detectContainerExtension(Data("ID3\u{04}\u{00}".utf8)) == "mp3", "Magic detects ID3 -> mp3")
+        try expect(OggOpusMuxer.detectContainerExtension(Data([0xFF, 0xF1, 0x50, 0x80])) == "aac", "Magic detects ADTS -> aac")
+        try expect(OggOpusMuxer.detectContainerExtension(Data([0xF8, 0x00, 0x00, 0x00])) == nil, "Raw D3200 Opus TOC has no container magic")
+
+        let misnamedM4aAsOgg = tmpDir.appendingPathComponent("feishu_misnamed.ogg")
+        let poisonedSiblingCaf = tmpDir.appendingPathComponent("feishu_misnamed.caf")
+        try Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20, 0x00, 0x00, 0x02, 0x00]).write(to: misnamedM4aAsOgg)
+        try Data("caff_poisoned_static".utf8).write(to: poisonedSiblingCaf)
+        let rescuedM4aURL = try OpusCodec.ensurePlayableURL(for: misnamedM4aAsOgg)
+        try expect(rescuedM4aURL.pathExtension == "m4a" && FileManager.default.fileExists(atPath: rescuedM4aURL.path), "ftypM4A misnamed .ogg rescued to .m4a")
+        try expect(!FileManager.default.fileExists(atPath: poisonedSiblingCaf.path), "Poisoned sibling .caf deleted when rescuing .m4a")
+
+        let corruptJsonOgg = tmpDir.appendingPathComponent("not_found_err.ogg")
+        try Data(#"{"error":"not_found","code":190002}"#.utf8).write(to: corruptJsonOgg)
+        var rejectedCorruptOgg = false
+        do {
+            _ = try OpusCodec.ensurePlayableURL(for: corruptJsonOgg)
+        } catch OpusCodecError.unsupportedContainer {
+            rejectedCorruptOgg = true
+        }
+        try expect(rejectedCorruptOgg && !FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("not_found_err.caf").path), "Non-Ogg garbage .ogg must throw unsupportedContainer instead of slicing into static .caf")
+
+        var rejectedM4aDecode = false
+        do {
+            _ = try OpusCodec.decodeToPCM16(Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20]))
+        } catch OpusCodecError.unsupportedContainer {
+            rejectedM4aDecode = true
+        }
+        try expect(rejectedM4aDecode, "OpusCodec.decodeToPCM16 must reject M4A/MP4 magic instead of slicing into 160B fake Opus frames")
+
+        let pb = PlaybackController()
+        var failedLoad = false
+        do {
+            try pb.loadAndPlay(recordingId: "bad-rec", title: "Bad", localURL: corruptJsonOgg, remoteURL: nil)
+        } catch {
+            failedLoad = true
+        }
+        try expect(failedLoad && pb.activeRecordingId == nil && !pb.isPlaying, "Failed PlaybackController.loadAndPlay leaves zero stale activeRecordingId")
     }
 
     static func checkSoftApWebSocketAndBesOta() throws {
@@ -547,11 +579,6 @@ enum ProtocolContractChecks {
         try expect(CloudPairing.parsePairInput("soundbean://pair?endpoint=http%3A%2F%2Fevil.example&invite=ab23cd45") == nil, "Non-HTTPS pair URL must be rejected")
         try expect(CloudPairing.generateQRCodeImage(from: "soundbean://pair?invite=AB23CD45") != nil, "CoreImage QR generated")
         try expect(FeishuMinutesClient.extractMinuteToken("https://airjelly.feishu.cn/minutes/obcn8899aabbcc?from=from_copylink") == "obcn8899aabbcc", "Feishu minute token extracted")
-        #if os(macOS)
-        let cliAuthErrJSON = Data(#"{"ok":false,"identity":"user","error":{"type":"authentication","subtype":"token_missing","message":"need_user_authorization"}}"#.utf8)
-        let parsedCliErr = FeishuMinutesClient.parseLarkCliErrorEnvelope(cliAuthErrJSON)
-        try expect(parsedCliErr?.requiresUserAuth == true, "lark-cli token_missing must trigger browser Device Flow login")
-        #endif
 
         // Canonical cloud UUID adoption & displayTranscriptText alias application
         let canonicalId = UUID().uuidString.lowercased()
@@ -577,10 +604,14 @@ enum ProtocolContractChecks {
         store.upsertDevice(SavedBeanDevice(serialNumber: "3200sn99", peripheralId: "AAAA-BBBB", bleMac: "F4:9D:8A:00:00:01", name: "MergedBean", firmware: "03.66", accountId: nil, hasBindingKey: false, updatedAt: .now))
         try expect(store.devices.count == 1 && store.devices[0].serialNumber == "3200sn99" && store.devices[0].peripheralId == "AAAA-BBBB" && store.devices[0].hasBindingKey, "upsertDevice coalesces cloud SN row and local peripheralId row")
 
-        // Backward-compatible AppPreferences decoding & 500MB LRU + clearSyncedAudioCache safety
-        let legacyPrefsJSON = Data(#"{"sttProvider":"apple","sourceLanguage":"zh-CN","targetLanguage":"en-US","guestLanguage":"en-US","autoPullOnConnect":true,"autoTranscribeAfterPull":true,"autoCloudSync":true,"findMyEnabled":false}"#.utf8)
+        // Backward-compatible AppPreferences decoding, polluted legacy en-US/en-US self-heal vs intentional modern en-US, & 500MB LRU safety
+        let legacyPrefsJSON = Data(#"{"sttProvider":"apple","sourceLanguage":"en-US","targetLanguage":"en-US","guestLanguage":"en-US","autoPullOnConnect":true,"autoTranscribeAfterPull":true,"autoCloudSync":true,"findMyEnabled":false}"#.utf8)
         let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: legacyPrefsJSON)
         try expect(decodedPrefs.autoPushFeishu == true, "Legacy preferences JSON defaults autoPushFeishu to true")
+        try expect(decodedPrefs.sourceLanguage == "zh-CN" && decodedPrefs.targetLanguage == "en-US", "Polluted legacy en-US/en-US preferences self-heal sourceLanguage to zh-CN")
+        let modernEnJSON = Data(#"{"sourceLanguage":"en-US","targetLanguage":"en-US","autoPullOnConnect":true,"autoTranscribeAfterPull":true,"autoCloudSync":true,"autoPushFeishu":true,"findMyEnabled":false}"#.utf8)
+        let modernEnPrefs = try JSONDecoder().decode(AppPreferences.self, from: modernEnJSON)
+        try expect(modernEnPrefs.sourceLanguage == "en-US", "Modern preferences without legacy keys preserve explicit English sourceLanguage")
 
         let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-cache-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: cacheDir) }
@@ -622,6 +653,94 @@ enum ProtocolContractChecks {
         try expect(cacheStore.isBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345), "Cloud-only delete suppresses auto-resurrection")
         cacheStore.clearBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345)
         try expect(!cacheStore.isBeanFileCloudDeleted(deviceSn: "3200sn99", fileId: 12345), "Manual sync or hardware delete clears cloud-deleted marker")
+
+        // Poisoned Feishu .ogg/.caf/.wave.json cache auto-heal on RecordingStore startup + rekeyRecording file & callback propagation
+        let healDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-heal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: healDir) }
+        do {
+            let seedStore = RecordingStore(baseDirectory: healDir)
+            let victimOgg = seedStore.recordingsDirectory.appendingPathComponent("victim.ogg")
+            let victimCaf = seedStore.recordingsDirectory.appendingPathComponent("victim.caf")
+            let victimWave = seedStore.recordingsDirectory.appendingPathComponent("victim.ogg.wave.json")
+            let poisonedHtmlM4a = seedStore.recordingsDirectory.appendingPathComponent("html_err.m4a")
+            let validOgg = seedStore.recordingsDirectory.appendingPathComponent("valid_bean.ogg")
+            try Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20]).write(to: victimOgg)
+            try Data("caff_static".utf8).write(to: victimCaf)
+            try Data("[0.5,0.4]".utf8).write(to: victimWave)
+            try Data("<html>502 Bad Gateway</html>".utf8).write(to: poisonedHtmlM4a)
+            try OggOpusMuxer.muxPackets([Data([0xF8])]).write(to: validOgg)
+            _ = seedStore.upsert(
+                RecordingItem(
+                    id: "victim",
+                    source: .feishuMinutes,
+                    feishuMinuteToken: "obcn_victim",
+                    title: "Poisoned Feishu Minute",
+                    localAudioFilename: "victim.ogg",
+                    audioS3Key: nil,
+                    audioFormat: "ogg",
+                    syncStatus: .synced,
+                    cloudRevision: 3
+                ),
+                markPendingSync: false
+            )
+            _ = seedStore.upsert(
+                RecordingItem(
+                    id: "html_err",
+                    source: .feishuMinutes,
+                    title: "Poisoned HTML M4A",
+                    localAudioFilename: "html_err.m4a",
+                    audioS3Key: "recordings/html_err/audio.m4a",
+                    audioFormat: "m4a",
+                    syncStatus: .synced,
+                    cloudRevision: 5
+                ),
+                markPendingSync: false
+            )
+            _ = seedStore.upsert(
+                RecordingItem(
+                    id: "valid_bean",
+                    source: .d3200,
+                    title: "Valid Bean Opus",
+                    localAudioFilename: "valid_bean.ogg",
+                    audioS3Key: "recordings/valid_bean/audio.ogg",
+                    audioFormat: "ogg",
+                    syncStatus: .synced,
+                    cloudRevision: 4
+                ),
+                markPendingSync: false
+            )
+        }
+        let healedStore = RecordingStore(baseDirectory: healDir)
+        let healedVictim = healedStore.recording(byId: "victim")
+        try expect(healedVictim?.localAudioFilename == nil && healedVictim?.audioFormat == nil, "Startup heal clears poisoned Feishu .ogg cache and bogus audioFormat='ogg'")
+        try expect(!FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("victim.ogg").path)
+            && !FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("victim.caf").path)
+            && !FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("victim.ogg.wave.json").path),
+            "Startup heal deletes poisoned .ogg, static-noise .caf, and .wave.json sidecar")
+        try expect(healedStore.recording(byId: "html_err")?.localAudioFilename == nil
+            && !FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("html_err.m4a").path),
+            "Startup heal purges non-container HTML/JSON files saved as .m4a")
+        try expect(healedStore.recording(byId: "valid_bean")?.localAudioFilename == "valid_bean.ogg"
+            && FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("valid_bean.ogg").path),
+            "Startup heal preserves genuine OggS Opus recordings")
+
+        // rekeyRecording renames local audio + sidecar and fires onRecordingRekeyed callback
+        let oldM4a = healedStore.recordingsDirectory.appendingPathComponent("local-temp-id.m4a")
+        let oldWave = healedStore.recordingsDirectory.appendingPathComponent("local-temp-id.m4a.wave.json")
+        try Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20]).write(to: oldM4a)
+        try Data("[0.2,0.8]".utf8).write(to: oldWave)
+        _ = healedStore.upsert(
+            RecordingItem(id: "local-temp-id", source: .feishuMinutes, title: "Rekey Me", localAudioFilename: "local-temp-id.m4a", audioFormat: "m4a", syncStatus: .synced, cloudRevision: 1),
+            markPendingSync: false
+        )
+        var rekeyObserved: (String, String)?
+        healedStore.onRecordingRekeyed = { oldId, newId in rekeyObserved = (oldId, newId) }
+        healedStore.rekeyRecording(from: "local-temp-id", to: "canonical-cloud-id")
+        try expect(rekeyObserved?.0 == "local-temp-id" && rekeyObserved?.1 == "canonical-cloud-id", "rekeyRecording fires onRecordingRekeyed")
+        try expect(healedStore.recording(byId: "canonical-cloud-id")?.localAudioFilename == "canonical-cloud-id.m4a", "rekeyRecording updates localAudioFilename")
+        try expect(FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("canonical-cloud-id.m4a").path)
+            && FileManager.default.fileExists(atPath: healedStore.recordingsDirectory.appendingPathComponent("canonical-cloud-id.m4a.wave.json").path),
+            "rekeyRecording renames audio file and waveform sidecar on disk")
     }
 
     static func checkIntelligenceEngineContracts() throws {
@@ -633,36 +752,14 @@ enum ProtocolContractChecks {
         try expect(acc.entries.count == 1 && acc.fullText == "今天讨论安克录音豆方案", "Final range must replace volatile and reject duplicate overwrite")
         try expect(acc.transcriptSegments.first?.endMs == 2200, "CMTimeRange converted to milliseconds")
 
-        // Soniox speaker diarization & two-way translation turn grouping
-        let tokens: [[String: Any]] = [
-            ["text": "你好，", "speaker": "1", "start_ms": 0, "end_ms": 400, "language": "zh", "is_final": true],
-            ["text": "欢迎参加评审。", "speaker": "1", "start_ms": 400, "end_ms": 1200, "language": "zh", "is_final": true],
-            ["text": "Hello, welcome to the review.", "translation_status": "translation", "language": "en", "is_final": true],
-            ["text": "<end>", "is_final": true],
-            ["text": "Thank you!", "speaker": "2", "start_ms": 1500, "end_ms": 2100, "language": "en", "is_final": true],
-            ["text": "非常感谢！", "translation_status": "translation", "language": "zh", "is_final": true],
+        // Extractive minutes fallback (used when Apple Intelligence FoundationModels is unavailable offline)
+        let sampleSegments = [
+            TranscriptSegment(startMs: 0, endMs: 4200, speaker: "说话人 1", text: "录音豆硬件固件已完成验证。"),
+            TranscriptSegment(startMs: 4500, endMs: 9000, speaker: "说话人 2", text: "下一步需要把云端同步推到 Railway。"),
         ]
-        let rendered = SonioxEngine.renderTokenStream(tokens)
-        try expect(rendered.segments.count == 2 && rendered.segments[0].speaker == "说话人 1" && rendered.segments[1].speaker == "说话人 2", "Soniox diarized segments")
-        let turns = SonioxEngine.renderTranslationTurns(tokens)
-        try expect(turns.count == 2 && turns[0].targetLanguage == "en" && turns[1].targetLanguage == "zh", "Two-way conversation turns")
-
-        // MOSS diarized JSON parsing
-        let mossJSON: [String: Any] = [
-            "duration": 12.4,
-            "language": "zh",
-            "segments": [
-                ["start": 0.0, "end": 4.2, "speaker": "A", "text": "录音豆硬件固件已完成验证。"],
-                ["start": 4.5, "end": 9.0, "speaker": "B", "text": "下一步需要把云端同步推到 Railway。"],
-            ],
-        ]
-        let mossParsed = try MossDiarizeQueue.parseDiarizedPayload(mossJSON)
-        try expect(mossParsed.segments.count == 2 && mossParsed.durationMs == 12_400, "MOSS segments parsed")
-
-        // Extractive minutes fallback
         let fallback = LocalMinutesEngine.generateExtractiveFallback(
-            transcript: mossParsed.text,
-            segments: mossParsed.segments,
+            transcript: sampleSegments.map(\.text).joined(separator: "\n"),
+            segments: sampleSegments,
             fallbackTitle: "默认标题"
         )
         try expect(!fallback.digest.summary.isEmpty && !fallback.digest.todos.isEmpty, "Extractive minutes picks action item")
@@ -708,6 +805,81 @@ final class ProtocolContractTests: XCTestCase {
     @MainActor
     func testAllProtocolContracts() throws {
         try ProtocolContractChecks.runAll()
+    }
+
+    @MainActor
+    func testWorkspaceAuthBindingAndNavigationStateMachines() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-ws-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ws = BeanWorkspace(baseDirectory: tmpDir, enableNetworkMonitor: false)
+        XCTAssertEqual(ws.authStatus, .ready, "Fresh workspace without Keychain key must default to .ready, never false-alarm .needsBinding")
+
+        func rx(status: UInt8 = 0x01, cmdType: UInt8, cmdId: UInt8, payload: Data) -> DecodedPacket {
+            let totalLen = 4 + 1 + 2 + 2 + payload.count + 1
+            var out = Data([0x09, 0xFF, 0x00, 0x00, status, cmdType, cmdId])
+            out.append(UInt8(totalLen & 0xFF))
+            out.append(UInt8((totalLen >> 8) & 0xFF))
+            out.append(payload)
+            out.append(ProtocolFrame.checksum(out))
+            return DecodedPacket(raw: out)
+        }
+
+        // 1. Unsolicited / unbind 0B/87 ACK (when isAwaitingBindAck == false) must NOT trap UI in .bindingPendingConfirm
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x87, payload: Data([0x00])))
+        XCTAssertEqual(ws.authStatus, .ready, "Unbind 0B/87 reply must keep .ready instead of entering .bindingPendingConfirm")
+
+        // 2. Firmware 0xFF rejection on file list (1A/0E) transitions .ready -> .needsBinding
+        ws.handleBlePacket(rx(cmdType: 0x1A, cmdId: 0x0E, payload: Data([0xFF])))
+        XCTAssertEqual(ws.authStatus, .needsBinding)
+
+        // 3. Rejected 0B/87 bind request keeps .needsBinding so urgent unbind/retry controls remain visible
+        ws.isAwaitingBindAck = true
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x87, payload: Data([0xFF])))
+        XCTAssertEqual(ws.authStatus, .needsBinding)
+
+        // 4. Accepted 0B/87 ACK moves to .bindingPendingConfirm (waiting for physical button press)
+        let bindSession = ws.crypto.startBindSession(accountId: String(repeating: "c3", count: 20))
+        ws.isAwaitingBindAck = true
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x87, payload: Data([0x00])))
+        XCTAssertEqual(ws.authStatus, .bindingPendingConfirm)
+
+        // 5. Valid 0B/88 100B+ ECDH confirmation completes binding -> .authenticated & saves 32B key in isolated vault
+        let fwPriv = P256.KeyAgreement.PrivateKey()
+        let shared = try XCTUnwrap(DeviceCrypto.computeSharedSecret(privateKey: fwPriv, peerPublicUncompressed: bindSession.publicKey))
+        var confirmPayload = Data([0x00, 0x41])
+        confirmPayload.append(fwPriv.publicKey.x963Representation)
+        confirmPayload.append(0x20)
+        confirmPayload.append(shared)
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x88, payload: confirmPayload))
+        XCTAssertEqual(ws.authStatus, .authenticated)
+
+        // 6. Spoofed 0B/88 ECDH shared secret returns to .needsBinding (keeping unbind button visible) and surfaces errorBanner
+        _ = ws.crypto.startBindSession(accountId: String(repeating: "d4", count: 20))
+        var badConfirm = Data([0x00, 0x41])
+        badConfirm.append(fwPriv.publicKey.x963Representation)
+        badConfirm.append(0x20)
+        badConfirm.append(Data(repeating: 0xEE, count: 32))
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x88, payload: badConfirm))
+        XCTAssertEqual(ws.authStatus, .needsBinding)
+        XCTAssertNotNil(ws.errorBanner)
+
+        // 7. Legacy/non-enforcing <100B 0B/88 short confirmation completes to .authenticated
+        ws.handleBlePacket(rx(cmdType: 0x0B, cmdId: 0x88, payload: Data([0x00])))
+        XCTAssertEqual(ws.authStatus, .authenticated)
+
+        // 8. Navigating recordings or tabs clears stale errorBanner; rekeyRecording & library deduplication work
+        ws.selectedRecordingId = "rec-old"
+        XCTAssertNil(ws.errorBanner, "Switching selectedRecordingId must clear stale errorBanner")
+        ws.showError("模拟错误")
+        ws.selectedTab = .device
+        XCTAssertNil(ws.errorBanner, "Switching selectedTab must clear stale errorBanner")
+
+        _ = ws.store.upsert(RecordingItem(id: "rec-old", deviceFileId: 9988, title: "Rekey Target", syncStatus: .synced, cloudRevision: 1), markPendingSync: false)
+        ws.deviceFiles = [OfflineFileEntry(fileId: 9988, sizeUnits: 2000, endTime: 1_735_000_010)]
+        XCTAssertEqual(ws.deduplicatedAllLibraryCount, 1, "Metadata-only recording overlapping unpulled Bean file must count once in All")
+        ws.store.rekeyRecording(from: "rec-old", to: "rec-canonical")
+        XCTAssertEqual(ws.selectedRecordingId, "rec-canonical")
     }
 }
 #endif

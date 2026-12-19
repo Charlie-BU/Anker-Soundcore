@@ -18,20 +18,14 @@ struct SettingsView: View {
     @State private var feishuMinuteUrlInput = ""
     @State private var showingFeishuConfig = false
 
-    // AI Keys & Apple Speech Capabilities
-    @State private var sonioxKey = ""
-    @State private var mossKey = ""
+    // Apple On-Device Translation & Fallback Speech State
+    @State private var showingAppleFallback = false
     @State private var appleCaps = AppleSpeechCapabilities()
     @State private var isDownloadingAssets = false
-    @State private var mossValidationStatus: String?
     @State private var audioCacheBytes: Int64 = 0
     @State private var confirmingClearCache = false
 
     @Environment(\.openURL) private var openURL
-
-    private var sttOptions: [BeanSelectMenu<String>.Option] {
-        SttProviderKind.allCases.map { .init(value: $0.rawValue, title: $0.title) }
-    }
 
     private var languageOptions: [BeanSelectMenu<String>.Option] {
         LanguageOption.commonPresets.map { .init(value: $0.code, title: $0.name) }
@@ -42,8 +36,8 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 railwayCloudCard
                 feishuMinutesCard
-                aiProvidersCard
                 automationPreferencesCard
+                translationAndFallbackCard
                 storageCacheCard
             }
             .padding(.horizontal, 16)
@@ -59,17 +53,9 @@ struct SettingsView: View {
         .background(Palette.app.ignoresSafeArea())
         .task {
             audioCacheBytes = workspace.clearableAudioCacheBytes
-            let keys = KeychainStore.loadProviderKeys(appSupportDirectory: workspace.store.baseDirectory)
-            sonioxKey = keys.sonioxApiKey
-            mossKey = keys.mossApiKey
             if let existingEndpoint = workspace.syncEngine.session?.normalizedEndpoint {
                 endpointInput = existingEndpoint
             }
-            #if os(macOS)
-            if feishuAppId.isEmpty, let detected = FeishuMinutesClient.detectLocalLarkAppId() {
-                feishuAppId = detected
-            }
-            #endif
             if let cloudAppId = workspace.syncEngine.feishuStatus.appId, !cloudAppId.isEmpty, feishuAppId.isEmpty {
                 feishuAppId = cloudAppId
             }
@@ -98,7 +84,7 @@ struct SettingsView: View {
 
         return SettingsGroupCard(
             "云端与多端配对",
-            subtitle: "iPhone 与 Mac 共享录音音频、逐字稿、飞书妙记与录音豆 0B/8B 绑定密钥",
+            subtitle: "iPhone 与 Mac 经 Railway 私密共享录音豆音频、飞书妙记纯音频及逐字稿纪要",
             systemImage: "icloud"
         ) {
             StatusBadge(text: statusText, tone: statusTone, dot: true)
@@ -145,7 +131,7 @@ struct SettingsView: View {
                 .confirmAction(
                     "退出本机云端配对？",
                     isPresented: $confirmingSignOut,
-                    message: "本机已下载的录音文件仍会保留在本地，可随时重新扫码连接。",
+                    message: "本机已缓存的录音仍会保留在本地，可随时重新扫码连接。",
                     confirm: "退出配对",
                     destructive: true
                 ) {
@@ -278,57 +264,48 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 2. Feishu Minutes Bidirectional Integration
+    // MARK: - 2. Feishu Minutes Primary AI & Cloud Audio Archiver
 
     private var feishuMinutesCard: some View {
         let fStatus = workspace.syncEngine.feishuStatus
         return SettingsGroupCard(
-            "飞书妙记互通",
-            subtitle: "独立于录音豆蓝牙绑定，支持拉取飞书妙记列表/逐字稿/纪要，以及把录音豆音频一键推上妙记",
+            "飞书妙记互通（主 AI 引擎）",
+            subtitle: "无需机器人（纯用户 OAuth）：自动将录音豆音频生成飞书妙记说话人逐字稿与纪要，并将历史妙记抽离纯音频转存云端",
             systemImage: "sparkles.rectangle.stack"
         ) {
             StatusBadge(
-                text: fStatus.connected ? (fStatus.userName.map { "已连接 · \($0)" } ?? "已连接") : "按需同步",
-                tone: fStatus.connected ? Palette.success : Palette.feishu,
+                text: fStatus.connected ? (fStatus.userName.map { "已连接 · \($0)" } ?? "已连接") : "未连接",
+                tone: fStatus.connected ? Palette.success : Palette.warning,
                 dot: true
             )
         } content: {
             FlowRow(spacing: 8, lineSpacing: 8) {
-                BeanButton(
-                    title: workspace.isSyncingFeishu ? "同步中…" : "同步飞书妙记",
-                    systemImage: "arrow.triangle.2.circlepath",
-                    variant: .primary,
-                    size: .compact,
-                    busy: workspace.isSyncingFeishu
-                ) {
-                    Task { @MainActor in await workspace.syncFeishuMinutes(urlOrToken: feishuMinuteUrlInput) }
-                }
-                .disabled(workspace.isSyncingFeishu)
-
-                #if os(macOS)
-                if FeishuMinutesClient.detectLocalLarkCliPath() != nil {
+                if fStatus.connected {
                     BeanButton(
-                        title: "本机 lark-cli 同步上云",
-                        systemImage: "terminal",
-                        variant: .secondary,
-                        size: .compact
+                        title: workspace.isSyncingFeishu ? "同步中…" : "同步飞书妙记",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        variant: .primary,
+                        size: .compact,
+                        busy: workspace.isSyncingFeishu
                     ) {
-                        Task { @MainActor in
-                            await workspace.syncFeishuMinutes(urlOrToken: feishuMinuteUrlInput, preferLocalCli: true)
-                        }
+                        Task { @MainActor in await workspace.syncFeishuMinutes(urlOrToken: feishuMinuteUrlInput) }
                     }
                     .disabled(workspace.isSyncingFeishu)
                 }
-                #endif
 
-                BeanButton(title: "网页 OAuth 授权", systemImage: "globe", variant: .secondary, size: .compact) {
+                BeanButton(
+                    title: fStatus.connected ? "重新网页 OAuth 授权" : "网页 OAuth 连接飞书",
+                    systemImage: "globe",
+                    variant: fStatus.connected ? .secondary : .primary,
+                    size: .compact
+                ) {
                     Task { @MainActor in
                         do {
                             let authURL = try await workspace.feishuClient.startOAuth()
                             openURL(authURL)
                         } catch {
                             showingFeishuConfig = true
-                            workspace.showError("请先配置飞书 App ID / Secret，或在 Mac 上使用 lark-cli 同步")
+                            workspace.showError("请先填入飞书自建应用的 App ID 与 App Secret（无需开启机器人能力）")
                         }
                     }
                 }
@@ -352,31 +329,33 @@ struct SettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("指定妙记链接或 minute_token（留空则拉取最近全部妙记）")
-                        .font(Typo.sublabelStrong)
-                        .foregroundStyle(Palette.inkSecondary)
-                    Spacer()
-                    if let appId = fStatus.appId, !appId.isEmpty {
-                        Text("App: \(appId)")
-                            .font(Typo.badge.monospaced())
-                            .foregroundStyle(Palette.inkTertiary)
+            if fStatus.connected {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("指定妙记链接或 minute_token（留空则拉取最近妙记并自动转存纯音频）")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.inkSecondary)
+                        Spacer()
+                        if let appId = fStatus.appId, !appId.isEmpty {
+                            Text("App: \(appId)")
+                                .font(Typo.badge.monospaced())
+                                .foregroundStyle(Palette.inkTertiary)
+                        }
                     }
-                }
 
-                HStack(spacing: 8) {
-                    TextField("https://feishu.cn/minutes/obcn...", text: $feishuMinuteUrlInput)
-                        .textFieldStyle(.plain)
-                        .font(Typo.control)
-                        .fieldSurface(compact: true)
+                    HStack(spacing: 8) {
+                        TextField("https://feishu.cn/minutes/obcn...", text: $feishuMinuteUrlInput)
+                            .textFieldStyle(.plain)
+                            .font(Typo.control)
+                            .fieldSurface(compact: true)
 
-                    if !feishuMinuteUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        BeanButton(title: "申请查看权限", variant: .secondary, size: .compact) {
-                            if let tk = FeishuMinutesClient.extractMinuteToken(feishuMinuteUrlInput) {
-                                Task { @MainActor in
-                                    try? await workspace.feishuClient.applyPermission(minuteToken: tk)
-                                    workspace.showNotice("已向妙记所有者发送权限申请")
+                        if !feishuMinuteUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            BeanButton(title: "申请查看权限", variant: .secondary, size: .compact) {
+                                if let tk = FeishuMinutesClient.extractMinuteToken(feishuMinuteUrlInput) {
+                                    Task { @MainActor in
+                                        try? await workspace.feishuClient.applyPermission(minuteToken: tk)
+                                        workspace.showNotice("已向妙记所有者发送权限申请")
+                                    }
                                 }
                             }
                         }
@@ -389,7 +368,7 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 11) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("飞书 App ID")
+                        Text("飞书自建应用 App ID（仅用于用户 OAuth 续期，无需开启机器人）")
                             .font(Typo.sublabelStrong)
                             .foregroundStyle(Palette.inkSecondary)
                         TextField("cli_xxxxxxxxxxxxxxxx", text: $feishuAppId)
@@ -399,7 +378,7 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("飞书 App Secret（用于云端 OAuth 自动续期）")
+                        Text("飞书 App Secret")
                             .font(Typo.sublabelStrong)
                             .foregroundStyle(Palette.inkSecondary)
                         SecureField("输入 App Secret", text: $feishuAppSecret)
@@ -439,7 +418,7 @@ struct SettingsView: View {
                                         do {
                                             try await workspace.feishuClient.importUserToken(accessToken: feishuAccessTokenInput, appId: feishuAppId)
                                             feishuAccessTokenInput = ""
-                                            workspace.showNotice("飞书令牌已存入云端")
+                                            workspace.showNotice("飞书用户令牌已存入云端")
                                         } catch {
                                             workspace.showError(error.localizedDescription)
                                         }
@@ -453,142 +432,12 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 3. AI Speech & Translation Providers
-
-    private var aiProvidersCard: some View {
-        let speechReady = appleCaps.speechStatus == .ready
-        let speechNeedsDownload = appleCaps.speechStatus == .needsDownload
-
-        return SettingsGroupCard(
-            "AI 语音与语言",
-            subtitle: "默认采用 Apple 端侧离线识别与翻译，可按需接入 Soniox 实时同传与 MOSS Pro 说话人分离",
-            systemImage: "cpu"
-        ) {
-            StatusBadge(
-                text: speechReady ? "端侧模型就绪" : (speechNeedsDownload ? "可下载离线包" : "云端引擎可用"),
-                tone: speechReady ? Palette.success : Palette.inkSecondary,
-                dot: true
-            )
-        } content: {
-            SettingRow(title: "默认语音转写引擎", subtitle: "录音拉取后与实时流默认调用的识别服务") {
-                BeanSelectMenu(
-                    label: "默认语音转写引擎",
-                    selection: $workspace.store.preferences.sttProvider,
-                    options: sttOptions
-                )
-            }
-
-            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-            SettingRow(title: "录音源语言", subtitle: "主要会议与录音发言语种") {
-                BeanSelectMenu(
-                    label: "录音源语言",
-                    selection: $workspace.store.preferences.sourceLanguage,
-                    options: languageOptions
-                )
-            }
-
-            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-            SettingRow(title: "默认翻译语言", subtitle: "逐字稿全文翻译的目标语种") {
-                BeanSelectMenu(
-                    label: "默认翻译语言",
-                    selection: $workspace.store.preferences.targetLanguage,
-                    options: languageOptions
-                )
-            }
-
-            if speechNeedsDownload {
-                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-                SettingRow(title: "Apple 端侧离线语音包", subtitle: "下载当前源语言的离线识别资产以支持无网转写") {
-                    BeanButton(
-                        title: isDownloadingAssets ? "下载中…" : "下载离线语音包",
-                        systemImage: "arrow.down.circle",
-                        variant: .secondary,
-                        size: .compact,
-                        busy: isDownloadingAssets
-                    ) {
-                        isDownloadingAssets = true
-                        Task { @MainActor in
-                            defer { isDownloadingAssets = false }
-                            do {
-                                try await workspace.appleSpeech.downloadSpeechAssets(sourceLanguage: workspace.store.preferences.sourceLanguage)
-                                appleCaps = await workspace.appleSpeech.inspectCapabilities(
-                                    sourceLanguage: workspace.store.preferences.sourceLanguage,
-                                    targetLanguage: workspace.store.preferences.targetLanguage
-                                )
-                            } catch {
-                                workspace.showError(error.localizedDescription)
-                            }
-                        }
-                    }
-                    .disabled(isDownloadingAssets)
-                }
-            }
-
-            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Soniox API Key（可选 · 60+ 语种实时双向同传）")
-                    .font(Typo.sublabelStrong)
-                    .foregroundStyle(Palette.inkSecondary)
-                SecureField("输入 Soniox API Key，自动加密存入本机钥匙串", text: $sonioxKey)
-                    .textFieldStyle(.plain)
-                    .font(Typo.monoCode)
-                    .fieldSurface(compact: true)
-                    .onChange(of: sonioxKey) { _, next in
-                        KeychainStore.saveProviderKeys(
-                            ProviderApiKeys(sonioxApiKey: next, mossApiKey: mossKey),
-                            appSupportDirectory: workspace.store.baseDirectory
-                        )
-                    }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("MOSS Pro API Key（可选 · 高精度中文多人说话人分离）")
-                    .font(Typo.sublabelStrong)
-                    .foregroundStyle(Palette.inkSecondary)
-                HStack(spacing: 8) {
-                    SecureField("输入 MOSS Pro API Key，自动加密存入本机钥匙串", text: $mossKey)
-                        .textFieldStyle(.plain)
-                        .font(Typo.monoCode)
-                        .fieldSurface(compact: true)
-                        .onChange(of: mossKey) { _, next in
-                            KeychainStore.saveProviderKeys(
-                                ProviderApiKeys(sonioxApiKey: sonioxKey, mossApiKey: next),
-                                appSupportDirectory: workspace.store.baseDirectory
-                            )
-                        }
-                    if !mossKey.isEmpty {
-                        BeanButton(title: "校验密钥", variant: .secondary, size: .compact) {
-                            Task { @MainActor in
-                                do {
-                                    try await MossDiarizeQueue.validateApiKey(mossKey)
-                                    mossValidationStatus = "MOSS Pro 密钥验证通过"
-                                    workspace.showNotice("MOSS Pro API Key 有效")
-                                } catch {
-                                    mossValidationStatus = error.localizedDescription
-                                    workspace.showError(error.localizedDescription)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let mossValidationStatus {
-                    Text(mossValidationStatus)
-                        .font(Typo.sublabel)
-                        .foregroundStyle(Palette.inkSecondary)
-                }
-            }
-        }
-    }
-
-    // MARK: - 4. Automation Workflow Switches & Local Cache Management
+    // MARK: - 3. Automation Workflow Switches
 
     private var automationPreferencesCard: some View {
         SettingsGroupCard(
             "静默同步与自动化",
-            subtitle: "配置完成后的自动静默上云、飞书妙记并行推送与转写策略",
+            subtitle: "录音结束后自动上云、自动推送飞书妙记生成说话人逐字稿与纪要",
             systemImage: "bolt.badge.clock"
         ) {
             EmptyView()
@@ -616,17 +465,6 @@ struct SettingsView: View {
             Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
 
             SettingRow(
-                title: "未连接飞书时自动端侧转写",
-                subtitle: "仅在未连接云端飞书妙记时作为兜底自动调用本机或已配置的语音引擎"
-            ) {
-                Toggle("", isOn: $workspace.store.preferences.autoTranscribeAfterPull)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-            }
-
-            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-            SettingRow(
                 title: "自动增量同步至 Railway 云端",
                 subtitle: "在 iPhone 与 Mac 之间静默保持录音库、星标与飞书纪要一致"
             ) {
@@ -637,11 +475,100 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - 4. Apple On-Device Translation & Offline Fallback
+
+    private var translationAndFallbackCard: some View {
+        let speechReady = appleCaps.speechStatus == .ready
+        let speechNeedsDownload = appleCaps.speechStatus == .needsDownload
+
+        return SettingsGroupCard(
+            "全文翻译与离线兜底",
+            subtitle: "逐字稿全文翻译使用 Apple 端侧离线模型；未连接飞书时可展开配置端侧离线语音兜底",
+            systemImage: "character.bubble"
+        ) {
+            BeanButton(
+                title: showingAppleFallback ? "收起离线兜底" : "离线语音兜底",
+                variant: .subtle,
+                size: .compact
+            ) {
+                showingAppleFallback.toggle()
+            }
+        } content: {
+            SettingRow(title: "默认翻译目标语言", subtitle: "详情页点击「翻译」时输出的目标语种") {
+                BeanSelectMenu(
+                    label: "默认翻译目标语言",
+                    selection: $workspace.store.preferences.targetLanguage,
+                    options: languageOptions
+                )
+            }
+
+            if showingAppleFallback {
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+                SettingRow(
+                    title: "未连接飞书时自动端侧兜底转写",
+                    subtitle: "仅在未连接飞书妙记时自动调用本机 Apple 离线语音识别（无说话人分离）"
+                ) {
+                    Toggle("", isOn: $workspace.store.preferences.autoTranscribeAfterPull)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+                SettingRow(
+                    title: "录音源语言（用于翻译与离线兜底）",
+                    subtitle: speechReady ? "当前语种端侧离线语音包已就绪" : "主要会议与录音发言语种"
+                ) {
+                    BeanSelectMenu(
+                        label: "录音源语言",
+                        selection: $workspace.store.preferences.sourceLanguage,
+                        options: languageOptions
+                    )
+                    .onChange(of: workspace.store.preferences.sourceLanguage) { _, newSource in
+                        if workspace.store.preferences.targetLanguage == newSource {
+                            workspace.store.preferences.targetLanguage = (newSource == "zh-CN") ? "en-US" : "zh-CN"
+                        }
+                    }
+                }
+
+                if speechNeedsDownload {
+                    SettingRow(title: "Apple 端侧离线语音包", subtitle: "下载当前源语言的离线识别资产以支持无网兜底") {
+                        BeanButton(
+                            title: isDownloadingAssets ? "下载中…" : "下载离线语音包",
+                            systemImage: "arrow.down.circle",
+                            variant: .secondary,
+                            size: .compact,
+                            busy: isDownloadingAssets
+                        ) {
+                            isDownloadingAssets = true
+                            Task { @MainActor in
+                                defer { isDownloadingAssets = false }
+                                do {
+                                    try await workspace.appleSpeech.downloadSpeechAssets(sourceLanguage: workspace.store.preferences.sourceLanguage)
+                                    appleCaps = await workspace.appleSpeech.inspectCapabilities(
+                                        sourceLanguage: workspace.store.preferences.sourceLanguage,
+                                        targetLanguage: workspace.store.preferences.targetLanguage
+                                    )
+                                } catch {
+                                    workspace.showError(error.localizedDescription)
+                                }
+                            }
+                        }
+                        .disabled(isDownloadingAssets)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. Local Cache Management
+
     private var storageCacheCard: some View {
         let formattedSize = ByteCountFormatter.string(fromByteCount: audioCacheBytes, countStyle: .file)
         return SettingsGroupCard(
             "存储空间管理",
-            subtitle: "所有录音以 Railway 云端为准，本机仅自动保留最近播放的临时缓存（上限 500 MB）",
+            subtitle: "所有录音与妙记纯音频以 Railway 云端为准，本机仅自动保留最近播放的临时缓存（上限 500 MB）",
             systemImage: "internaldrive"
         ) {
             EmptyView()

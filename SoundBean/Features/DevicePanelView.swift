@@ -2,15 +2,15 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Complete D3200 Hardware Management Cockpit:
-/// Dual battery rings, 64GB storage bar, standalone `0B/87 -> 0B/88` ECDH binding & `0B/8B` auth,
-/// `btsnoop` key extractor, offline file inventory (BLE pull + SoftAP batch Wi-Fi), `10/A2` Find My, `FF/*` logs, and BES OTA.
+/// Dual battery rings, 64GB storage bar, offline file inventory (BLE queue + SoftAP batch Wi-Fi),
+/// clock calibration & `10/A2` Find My, and collapsible advanced settings (`0B/87` binding only when needed, `FF/*` logs, BES OTA).
 struct DevicePanelView: View {
     @Bindable var workspace: BeanWorkspace
 
     @State private var manualAccountId = ""
     @State private var manualBindingKeyHex = ""
     @State private var manualEmail = ""
-    @State private var showingManualKeyForm = false
+    @State private var showingDeveloperKeyTools = false
     @State private var showingAdvanced = false
     @State private var importingBtsnoop = false
     @State private var importingFirmware = false
@@ -23,13 +23,15 @@ struct DevicePanelView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 hardwareHeroCard
+                if workspace.ble.isConnected && (workspace.authStatus == .needsBinding || workspace.authStatus == .bindingPendingConfirm) {
+                    urgentBindingPromptCard
+                }
                 if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
                     SoftApProgressCard(workspace: workspace)
                 }
-                quickControlsCard
-                bindingAndAuthCard
                 offlineFilesCard
-                advancedDiagnosticsAndOtaCard
+                quickControlsCard
+                advancedSettingsAndOtaCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
@@ -95,7 +97,9 @@ struct DevicePanelView: View {
 
                     HStack(spacing: 7) {
                         StatusBadge(
-                            text: workspace.isSoftApSessionActive ? "Wi-Fi 快传中" : (workspace.isAutoReconnecting ? "自动重连中" : workspace.glyphState.badgeText),
+                            text: workspace.isRecordingOnBean
+                                ? "机身录音中"
+                                : (workspace.isSoftApSessionActive ? "Wi-Fi 快传中" : (workspace.isAutoReconnecting ? "自动重连中" : workspace.glyphState.badgeText)),
                             tone: workspace.glyphState.statusColor,
                             dot: true
                         )
@@ -175,186 +179,33 @@ struct DevicePanelView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Quick Controls (`18/82`, `01/A6`, `10/A2`)
-
-    private var quickControlsCard: some View {
-        SettingsGroupCard("硬件控制", subtitle: "实时启停机身录音、时钟校准与蜂鸣查找", systemImage: "switch.2") {
-            FlowRow(spacing: 10, lineSpacing: 10) {
-                BeanButton(
-                    title: workspace.isRecordingOnBean ? "停止机身录音" : "开始机身录音",
-                    systemImage: workspace.isRecordingOnBean ? "stop.fill" : "record.circle",
-                    variant: workspace.isRecordingOnBean ? .recording : .primary
-                ) {
-                    Task { @MainActor in
-                        if workspace.isRecordingOnBean {
-                            await workspace.stopBeanRecording()
-                        } else {
-                            await workspace.startBeanRecording()
-                        }
-                    }
-                }
-                .disabled(!workspace.ble.isConnected)
-
-                BeanButton(
-                    title: "校准机身时钟",
-                    systemImage: "clock.badge.checkmark",
-                    variant: .secondary
-                ) {
-                    Task { @MainActor in
-                        try? await workspace.ble.writeFrame(DeviceCommands.syncTime())
-                        workspace.showNotice("已校准录音豆 UTC 时钟与本地时区")
-                    }
-                }
-                .disabled(!workspace.ble.isConnected)
-            }
-
-            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-            SettingRow(
-                title: "查找录音豆与提示音 (10/A2)",
-                subtitle: "开启或关闭机身查找蜂鸣与硬件状态提示"
-            ) {
-                Toggle("", isOn: Binding(
-                    get: { workspace.store.preferences.findMyEnabled },
-                    set: { val in Task { @MainActor in await workspace.toggleFindMy(val) } }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(!workspace.ble.isConnected)
-            }
-
-            if let pickup = workspace.deviceInfo.pickupIndicatorLight,
-               let autoOff = workspace.deviceInfo.autoPowerOffEnabled {
-                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-                FlowRow(spacing: 14, lineSpacing: 6) {
-                    Label("拾音指示灯：\(pickup ? "开启" : "关闭")", systemImage: "lightbulb")
-                    Label("自动关机：\(autoOff ? "开启" : "关闭")", systemImage: "power")
-                    if !workspace.deviceInfo.boxMac.isEmpty {
-                        Text("MAC \(workspace.deviceInfo.boxMac)")
-                            .monospaced()
-                    }
-                }
-                .font(Typo.sublabel)
-                .foregroundStyle(Palette.inkSecondary)
-            }
-        }
-    }
-
-    // MARK: - Standalone Hardware Binding & `0B/8B` Key Vault
-
-    private var bindingAndAuthCard: some View {
-        let sn = workspace.deviceInfo.serialNumber.isEmpty ? workspace.store.lastConnectedSerialNumber : workspace.deviceInfo.serialNumber
-        let savedCreds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: workspace.store.baseDirectory)
-
+    /// Shown ONLY when the connected D3200 firmware genuinely returned `0xFF` rejection or is awaiting hardware button confirmation.
+    private var urgentBindingPromptCard: some View {
+        let waitingButton = workspace.authStatus == .bindingPendingConfirm
         return SettingsGroupCard(
-            "硬件绑定与密钥",
-            subtitle: "脱离飞书客户端完成 P-256 ECDH 绑定，经 Railway 在 iPhone 与 Mac 间私密漫游",
+            waitingButton ? "请轻按一次录音豆机身按键" : "需要完成一次录音豆绑定",
+            subtitle: waitingButton
+                ? "请在 60 秒内轻按录音豆实体按键完成绑定确认，完成后 Mac 与 iPhone 将自动共享权限"
+                : "当前录音豆固件开启了导出鉴权保护。绑定一次后，Mac 与 iPhone 自动共享权限，无需重复操作",
             systemImage: "key.radiowaves.forward"
         ) {
             StatusBadge(
                 text: workspace.authStatus.label,
-                tone: workspace.authStatus == .authenticated ? Palette.success : (savedCreds != nil ? Palette.accentText : Palette.inkSecondary),
+                tone: waitingButton ? Palette.accentText : Palette.warning,
                 dot: true
             )
         } content: {
-            if let savedCreds {
-                Text("已保存 32 字节 bindingKey（账号 \(savedCreds.accountId.prefix(12))…），双端重连时自动完成 0B/8B 鉴权。")
-                    .font(Typo.secondaryBody)
-                    .foregroundStyle(Palette.inkSecondary)
-                    .lineSpacing(3)
-            } else {
-                Text("当前本机尚未保存硬件绑定密钥。首次连接录音豆时点击「独立绑定录音豆」，或从抓包文件导入。")
-                    .font(Typo.secondaryBody)
-                    .foregroundStyle(Palette.inkSecondary)
-                    .lineSpacing(3)
-            }
-
-            FlowRow(spacing: 8, lineSpacing: 8) {
-                BeanButton(title: "独立绑定录音豆", systemImage: "link.badge.plus", variant: .primary, size: .compact) {
-                    Task { @MainActor in await workspace.performStandaloneHardwareBind() }
-                }
-                .disabled(!workspace.ble.isConnected)
-
-                if savedCreds != nil {
-                    BeanButton(title: "重发 0B/8B 鉴权", systemImage: "checkmark.shield", variant: .secondary, size: .compact) {
-                        Task { @MainActor in await workspace.send0B8BAuthIfAvailable() }
-                    }
-                    .disabled(!workspace.ble.isConnected)
-                }
-
-                BeanButton(title: "导入 btsnoop 抓包", systemImage: "doc.badge.gearshape", variant: .secondary, size: .compact) {
-                    importingBtsnoop = true
-                }
-
+            FlowRow(spacing: 10, lineSpacing: 8) {
                 BeanButton(
-                    title: showingManualKeyForm ? "收起手动录入" : "手动录入密钥",
-                    systemImage: "keyboard",
-                    variant: .subtle,
+                    title: waitingButton ? "重新发送绑定请求" : "绑定这台录音豆",
+                    systemImage: "link.badge.plus",
+                    variant: .primary,
                     size: .compact
                 ) {
-                    showingManualKeyForm.toggle()
+                    Task { @MainActor in await workspace.performStandaloneHardwareBind() }
                 }
-
-                if workspace.ble.isConnected {
-                    BeanButton(title: "解绑设备", variant: .danger, size: .compact) {
-                        confirmingUnbind = true
-                    }
-                }
-            }
-            .confirmAction(
-                "确定解绑当前安克录音豆？",
-                isPresented: $confirmingUnbind,
-                message: "将发送 0B/87 00 解绑指令并移除本机缓存的绑定密钥，机身离线录音文件不受影响。",
-                confirm: "确认解绑",
-                destructive: true
-            ) {
-                Task { @MainActor in await workspace.performStockUnbind() }
-            }
-
-            if showingManualKeyForm {
-                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
-
-                VStack(alignment: .leading, spacing: 11) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("账号标识 (accountId)")
-                            .font(Typo.sublabelStrong)
-                            .foregroundStyle(Palette.inkSecondary)
-                        TextField("40 位十六进制或用户 ID", text: $manualAccountId)
-                            .textFieldStyle(.plain)
-                            .font(Typo.monoCode)
-                            .fieldSurface(compact: true)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("绑定密钥 (bindingKey，32 字节 Hex)")
-                            .font(Typo.sublabelStrong)
-                            .foregroundStyle(Palette.inkSecondary)
-                        TextField("64 位十六进制字符串", text: $manualBindingKeyHex)
-                            .textFieldStyle(.plain)
-                            .font(Typo.monoCode)
-                            .fieldSurface(compact: true)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("关联邮箱（可选，0B/03）")
-                            .font(Typo.sublabelStrong)
-                            .foregroundStyle(Palette.inkSecondary)
-                        TextField("name@example.com", text: $manualEmail)
-                            .textFieldStyle(.plain)
-                            .font(Typo.control)
-                            .fieldSurface(compact: true)
-                    }
-
-                    BeanButton(title: "保存并同步至云端保险库", systemImage: "icloud.and.arrow.up", variant: .primary) {
-                        Task { @MainActor in
-                            await workspace.saveManualAuthCredentials(
-                                accountId: manualAccountId,
-                                bindingKeyHex: manualBindingKeyHex,
-                                email: manualEmail.isEmpty ? nil : manualEmail
-                            )
-                            showingManualKeyForm = false
-                        }
-                    }
+                BeanButton(title: "先解绑旧账号", variant: .subtle, size: .compact) {
+                    confirmingUnbind = true
                 }
             }
         }
@@ -365,7 +216,7 @@ struct DevicePanelView: View {
     private var offlineFilesCard: some View {
         SettingsGroupCard(
             "机身离线录音 (\(workspace.deviceFiles.count))",
-            subtitle: "查看录音豆 64GB 存储内的原始文件，连接后自动排队同步上云并支持断点续传",
+            subtitle: "按录音豆实体按键录音结束后，连接蓝牙即自动排队同步上云并推送飞书妙记",
             systemImage: "internaldrive"
         ) {
             if workspace.ble.isConnected {
@@ -439,7 +290,6 @@ struct DevicePanelView: View {
 
                 switch state {
                 case .syncedInCloud, .savedPendingCloud:
-                    // Completed items never display a progress bar — only clean cloud status + optional hardware delete.
                     if workspace.ble.isConnected {
                         beanDeleteButton(entry: entry, alreadySynced: state == .syncedInCloud)
                     }
@@ -501,12 +351,69 @@ struct DevicePanelView: View {
         }
     }
 
-    // MARK: - Advanced Diagnostics (`FF/*`) & BES Firmware OTA (`01/BB`)
+    // MARK: - Quick Controls (`01/A6`, `10/A2`)
 
-    private var advancedDiagnosticsAndOtaCard: some View {
-        SettingsGroupCard(
-            "诊断与固件升级",
-            subtitle: "拉取 FF/21 硬件日志、恢复出厂设置与 BEST 12 步 CRC32 固件更新",
+    private var quickControlsCard: some View {
+        SettingsGroupCard("硬件设置", subtitle: "机身时钟校准与蜂鸣查找", systemImage: "switch.2") {
+            SettingRow(
+                title: "校准机身时钟",
+                subtitle: "同步当前时区与 UTC 时间戳，确保离线录音时间准确"
+            ) {
+                BeanButton(
+                    title: "立即校准",
+                    systemImage: "clock.badge.checkmark",
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    Task { @MainActor in
+                        try? await workspace.ble.writeFrame(DeviceCommands.syncTime())
+                        workspace.showNotice("已校准录音豆 UTC 时钟与本地时区")
+                    }
+                }
+                .disabled(!workspace.ble.isConnected)
+            }
+
+            Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
+            SettingRow(
+                title: "查找录音豆与提示音",
+                subtitle: "开启或关闭机身查找蜂鸣与硬件状态提示"
+            ) {
+                Toggle("", isOn: Binding(
+                    get: { workspace.store.preferences.findMyEnabled },
+                    set: { val in Task { @MainActor in await workspace.toggleFindMy(val) } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(!workspace.ble.isConnected)
+            }
+
+            if let pickup = workspace.deviceInfo.pickupIndicatorLight,
+               let autoOff = workspace.deviceInfo.autoPowerOffEnabled {
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+                FlowRow(spacing: 14, lineSpacing: 6) {
+                    Label("拾音指示灯：\(pickup ? "开启" : "关闭")", systemImage: "lightbulb")
+                    Label("自动关机：\(autoOff ? "开启" : "关闭")", systemImage: "power")
+                    if !workspace.deviceInfo.boxMac.isEmpty {
+                        Text("MAC \(workspace.deviceInfo.boxMac)")
+                            .monospaced()
+                    }
+                }
+                .font(Typo.sublabel)
+                .foregroundStyle(Palette.inkSecondary)
+            }
+        }
+    }
+
+    // MARK: - Collapsible Advanced Settings (Hardware Binding, Diagnostic Logs & BES OTA)
+
+    private var advancedSettingsAndOtaCard: some View {
+        let sn = workspace.deviceInfo.serialNumber.isEmpty ? workspace.store.lastConnectedSerialNumber : workspace.deviceInfo.serialNumber
+        let savedCreds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: workspace.store.baseDirectory)
+
+        return SettingsGroupCard(
+            "高级设置与固件维护",
+            subtitle: "设备绑定管理、蓝牙诊断日志与固件镜像升级（日常使用无需展开）",
             systemImage: "wrench.and.screwdriver"
         ) {
             BeanButton(
@@ -518,6 +425,84 @@ struct DevicePanelView: View {
             }
         } content: {
             if showingAdvanced {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("硬件绑定管理")
+                            .font(Typo.sublabelStrong)
+                            .foregroundStyle(Palette.ink)
+                        Spacer()
+                        StatusBadge(
+                            text: savedCreds != nil ? "已存共享密钥" : workspace.authStatus.label,
+                            tone: (workspace.authStatus == .authenticated || savedCreds != nil) ? Palette.success : Palette.inkSecondary,
+                            dot: true
+                        )
+                    }
+                    Text("仅在新版强制鉴权固件提示需要绑定时使用；绑定一次后 Mac 与 iPhone 自动经云端共享权限。")
+                        .font(Typo.sublabel)
+                        .foregroundStyle(Palette.inkSecondary)
+
+                    FlowRow(spacing: 8, lineSpacing: 8) {
+                        BeanButton(title: "绑定这台录音豆", systemImage: "link.badge.plus", variant: .primary, size: .compact) {
+                            Task { @MainActor in await workspace.performStandaloneHardwareBind() }
+                        }
+                        .disabled(!workspace.ble.isConnected)
+
+                        if workspace.ble.isConnected || savedCreds != nil {
+                            BeanButton(title: "解绑设备", variant: .danger, size: .compact) {
+                                confirmingUnbind = true
+                            }
+                            .disabled(!workspace.ble.isConnected)
+                        }
+
+                        BeanButton(
+                            title: showingDeveloperKeyTools ? "收起开发者密钥工具" : "开发者密钥工具",
+                            systemImage: "key",
+                            variant: .subtle,
+                            size: .compact
+                        ) {
+                            showingDeveloperKeyTools.toggle()
+                        }
+                    }
+
+                    if showingDeveloperKeyTools {
+                        VStack(alignment: .leading, spacing: 10) {
+                            BeanButton(title: "从 btsnoop 抓包导入密钥", systemImage: "doc.badge.gearshape", variant: .secondary, size: .compact) {
+                                importingBtsnoop = true
+                            }
+
+                            TextField("账号标识 (accountId)", text: $manualAccountId)
+                                .textFieldStyle(.plain)
+                                .font(Typo.monoCode)
+                                .fieldSurface(compact: true)
+
+                            TextField("64 位十六进制绑定密钥 (bindingKey)", text: $manualBindingKeyHex)
+                                .textFieldStyle(.plain)
+                                .font(Typo.monoCode)
+                                .fieldSurface(compact: true)
+
+                            TextField("关联邮箱（可选）", text: $manualEmail)
+                                .textFieldStyle(.plain)
+                                .font(Typo.control)
+                                .fieldSurface(compact: true)
+
+                            BeanButton(title: "保存并同步密钥至云端", systemImage: "icloud.and.arrow.up", variant: .secondary, size: .compact) {
+                                Task { @MainActor in
+                                    await workspace.saveManualAuthCredentials(
+                                        accountId: manualAccountId,
+                                        bindingKeyHex: manualBindingKeyHex,
+                                        email: manualEmail.isEmpty ? nil : manualEmail
+                                    )
+                                    showingDeveloperKeyTools = false
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+
+                Rectangle().fill(Palette.hairlineSoft).frame(height: 1)
+
                 FlowRow(spacing: 8, lineSpacing: 8) {
                     BeanButton(title: "拉取固件日志 (FF/21)", systemImage: "doc.text.magnifyingglass", variant: .secondary, size: .compact) {
                         Task { @MainActor in await workspace.pullDeviceDiagnosticLogs() }
@@ -529,7 +514,7 @@ struct DevicePanelView: View {
                         workspace.showNotice("已复制完整 BLE 诊断日志")
                     }
 
-                    BeanButton(title: "恢复出厂设置 (01/B8)", variant: .danger, size: .compact) {
+                    BeanButton(title: "恢复出厂设置", variant: .danger, size: .compact) {
                         confirmingReset = true
                     }
                     .disabled(!workspace.ble.isConnected)
@@ -592,10 +577,19 @@ struct DevicePanelView: View {
                     .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             } else {
-                Text("需要排查蓝牙握手日志或刷写 D3200 固件镜像时点击右上角「展开」。")
+                Text("需要管理硬件绑定、排查蓝牙日志或刷写固件时点击右上角「展开」。")
                     .font(Typo.sublabel)
                     .foregroundStyle(Palette.inkTertiary)
             }
+        }
+        .confirmAction(
+            "确定解绑当前安克录音豆？",
+            isPresented: $confirmingUnbind,
+            message: "将向录音豆发送解绑指令并清除本机保存的绑定密钥，机身离线录音文件不受影响。",
+            confirm: "确认解绑",
+            destructive: true
+        ) {
+            Task { @MainActor in await workspace.performStockUnbind() }
         }
     }
 }

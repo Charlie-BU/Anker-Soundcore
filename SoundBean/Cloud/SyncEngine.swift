@@ -70,7 +70,7 @@ private struct RemoteSyncPayload: Decodable {
 @Observable
 final class SyncEngine {
     static let quietOfflineGrace: Duration = .seconds(10)
-    private static let allowedAudioFormats: Set<String> = ["ogg", "opus", "m4a", "wav", "caf"]
+    private static let allowedAudioFormats: Set<String> = ["ogg", "opus", "m4a", "mp3", "mp4", "aac", "wav", "caf"]
 
     var onRemoteDeleted: (@MainActor (String) -> Void)?
 
@@ -114,11 +114,19 @@ final class SyncEngine {
         return store.recordings.contains { rec in
             guard let tk = rec.feishuMinuteToken, !tk.isEmpty else { return false }
             guard now.timeIntervalSince(rec.updatedAt) < Self.feishuArtifactPollWindow else { return false }
-            return !rec.hasTranscript || !rec.hasDigest
+            return !rec.hasTranscript || !rec.hasDigest || (rec.source == .feishuMinutes && rec.audioS3Key == nil)
         }
     }
 
     func isAwaitingFeishuArtifacts(_ rec: RecordingItem) -> Bool {
+        if rec.source == .d3200,
+           (rec.syncStatus == .pendingUpload || rec.syncStatus == .uploading),
+           isPaired,
+           feishuStatus.connected,
+           store.preferences.autoPushFeishu,
+           (!rec.hasTranscript || !rec.hasDigest) {
+            return true
+        }
         let now = Date.now
         if let pushedAt = pendingFeishuAutoPushIds[rec.id],
            now.timeIntervalSince(pushedAt) < Self.feishuAutoPushGraceWindow,
@@ -240,6 +248,15 @@ final class SyncEngine {
     }
 
     // MARK: - Incremental Push + Pull
+
+    /// Waits for any in-flight S3/metadata sync pass to finish, then runs one authoritative sync pass.
+    func waitForIdleAndSync() async {
+        let deadline = Date.now.addingTimeInterval(60)
+        while isSyncing && !Task.isCancelled && Date.now < deadline {
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        await syncNow()
+    }
 
     func syncNow() async {
         guard let activeSession = session, activeSession.isValid else {
@@ -375,7 +392,10 @@ final class SyncEngine {
                 var byteSize = item.sizeBytes
 
                 if s3Key == nil, let localURL = store.localAudioURL(for: item) {
-                    let uploadSource = (try? OpusCodec.ensureOggURL(for: localURL)) ?? localURL
+                    let srcExt = localURL.pathExtension.lowercased()
+                    let uploadSource = (srcExt == "opus" || srcExt == "ogg")
+                        ? ((try? OpusCodec.ensureOggURL(for: localURL)) ?? localURL)
+                        : localURL
                     let ext = uploadSource.pathExtension.lowercased().isEmpty ? "ogg" : uploadSource.pathExtension.lowercased()
                     let fileData = try Data(contentsOf: uploadSource)
                     if !fileData.isEmpty {
@@ -580,14 +600,24 @@ final class SyncEngine {
 
     // MARK: - Cloud Audio Playback & Local Caching
 
-    /// Resolves a playable local file (downloading & caching S3 `.ogg` -> `.caf` automatically) or remote stream URL.
+    /// Resolves a playable local file (downloading & caching Railway S3 `.ogg`/`.m4a` with container magic verification)
+    /// or streams Feishu direct fallback media via `AVPlayer` while Railway transcodes `.m4a` to S3 in the background.
     func resolveAudioForPlayback(recordingId: String) async throws -> (localURL: URL?, remoteURL: URL?) {
-        guard let item = store.recording(byId: recordingId) else {
-            throw CloudClientError.serverError("找不到录音记录")
+        guard var item = store.recording(byId: recordingId) else {
+            throw CloudClientError.serverError("找不到该录音记录")
         }
         if let local = store.localAudioURL(for: item) {
-            store.touchCachedAudio(for: item)
-            return (local, nil)
+            let ext = local.pathExtension.lowercased()
+            let head = OggOpusMuxer.readFileMagic(at: local) ?? Data()
+            let magic = OggOpusMuxer.detectContainerExtension(head)
+            if (ext == "ogg" && magic != "ogg") || (ext != "opus" && magic == nil) {
+                // Self-heal poisoned local cache on the spot and fetch authoritative cloud audio below.
+                store.healPoisonedAudioCache()
+                item = store.recording(byId: recordingId) ?? item
+            } else {
+                store.touchCachedAudio(for: item)
+                return (local, nil)
+            }
         }
         guard let activeSession = session, activeSession.isValid else {
             throw CloudClientError.notPaired
@@ -595,37 +625,63 @@ final class SyncEngine {
 
         struct PlayResp: Decodable {
             let source: String
+            let format: String?
             let playUrl: String
         }
-        let raw = try await CloudHTTP.request(
-            path: "/v1/recordings/\(item.id)/play-url",
-            method: "GET",
-            session: activeSession
-        )
+        let raw: Data
+        do {
+            raw = try await CloudHTTP.request(
+                path: "/v1/recordings/\(item.id)/play-url",
+                method: "GET",
+                session: activeSession
+            )
+        } catch let CloudClientError.httpStatus(status, msg) where status == 404 {
+            // Reconcile local store immediately if this item was deleted or rekeyed on another device.
+            Task { @MainActor [weak self] in
+                await self?.syncNow()
+            }
+            throw CloudClientError.httpStatus(status, msg)
+        }
         let resp = try JSONDecoder().decode(PlayResp.self, from: raw)
         guard let remoteURL = URL(string: resp.playUrl) else {
             throw CloudClientError.invalidEndpoint
         }
 
-        // For Railway S3 `.ogg` / `.opus`, cache locally and build `.caf` so AVAudioPlayer & WaveformAnalyzer work natively!
-        let rawExt = (item.audioFormat ?? "ogg").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let ext = Self.allowedAudioFormats.contains(rawExt) ? rawExt : "ogg"
-        if resp.source == "s3" || ext == "ogg" || ext == "opus" {
-            let (downloaded, httpResp) = try await URLSession.shared.data(from: remoteURL)
-            let code = (httpResp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code), !downloaded.isEmpty else {
-                throw CloudClientError.serverError("下载云端音频失败 (HTTP \(code))")
-            }
-            let filename = "\(item.id).\(ext)"
-            let localTarget = store.recordingsDirectory.appendingPathComponent(filename)
-            try downloaded.write(to: localTarget, options: .atomic)
-            _ = try? OpusCodec.ensurePlayableURL(for: localTarget)
-            store.update(item.id, markPendingSync: false) { $0.localAudioFilename = filename }
-            store.touchCachedAudio(for: store.recording(byId: item.id) ?? item)
-            store.pruneAudioCacheIfNeeded()
-            return (localTarget, nil)
+        // While Railway is still extracting pure `.m4a` audio to S3 in the background, stream Feishu media directly via AVPlayer
+        // instead of buffering multi-hundred-MB MP4 video into memory or mislabeling it as `.ogg`!
+        if resp.source == "feishu" {
+            startFeishuArtifactPollerIfNeeded()
+            return (nil, remoteURL)
         }
 
-        return (nil, remoteURL)
+        let (tempFileURL, httpResp) = try await URLSession.shared.download(from: remoteURL)
+        defer { try? FileManager.default.removeItem(at: tempFileURL) }
+        let code = (httpResp as? HTTPURLResponse)?.statusCode ?? 0
+        let downloadedBytes = (try? tempFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard (200..<300).contains(code), downloadedBytes > 0 else {
+            throw CloudClientError.serverError("下载云端音频失败 (HTTP \(code))")
+        }
+
+        let head = OggOpusMuxer.readFileMagic(at: tempFileURL) ?? Data()
+        guard let detectedExt = OggOpusMuxer.detectContainerExtension(head),
+              Self.allowedAudioFormats.contains(detectedExt) else {
+            throw CloudClientError.serverError("下载的云端音频格式异常或文件已损坏")
+        }
+        let finalExt = detectedExt
+
+        let filename = "\(item.id).\(finalExt)"
+        let localTarget = store.recordingsDirectory.appendingPathComponent(filename)
+        try? FileManager.default.removeItem(at: localTarget)
+        try FileManager.default.moveItem(at: tempFileURL, to: localTarget)
+        if finalExt == "ogg" || finalExt == "opus" {
+            _ = try OpusCodec.ensurePlayableURL(for: localTarget)
+        }
+        store.update(item.id, markPendingSync: false) {
+            $0.localAudioFilename = filename
+            $0.audioFormat = finalExt
+        }
+        store.touchCachedAudio(for: store.recording(byId: item.id) ?? item)
+        store.pruneAudioCacheIfNeeded()
+        return (localTarget, nil)
     }
 }

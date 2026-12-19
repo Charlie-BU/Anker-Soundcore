@@ -89,8 +89,13 @@ enum WaveformAnalyzer {
             if !collected.isEmpty { return collected }
         }
 
-        // Fallback: decode raw Opus / Ogg directly via OpusCodec
-        if let raw = try? Data(contentsOf: sourceURL),
+        // Fallback: decode raw D3200 `.opus` or `OggS` Opus directly via OpusCodec (never slurp `.mp4` or non-Opus files into RAM)
+        let ext = sourceURL.pathExtension.lowercased()
+        let fileBytes = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if fileBytes > 0 && fileBytes <= 64 * 1024 * 1024,
+           let head = OggOpusMuxer.readFileMagic(at: sourceURL),
+           (OggOpusMuxer.isOgg(head) || (ext == "opus" && OggOpusMuxer.detectContainerExtension(head) == nil)),
+           let raw = try? Data(contentsOf: sourceURL),
            let pcm16 = try? OpusCodec.decodeToPCM16(raw, sampleRate: 16_000),
            pcm16.count >= 2 {
             let count = pcm16.count / 2

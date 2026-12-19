@@ -360,3 +360,54 @@ struct ScannedBeanDevice: Sendable, Codable, Equatable, Identifiable {
         return parts.joined(separator: " · ")
     }
 }
+
+/// Decodes 166-byte D3200 `1A/08` & `1A/12` slice packets (`[seq u32 LE][flags u8][160B Opus][pad u8?]`).
+enum TransportSliceParser {
+    struct DecodedSlice: Sendable {
+        let sequence: UInt32
+        let flags: UInt8
+        let opusFrame: Data
+        let highlightMs: Int?
+    }
+
+    static func parseSlices(
+        rawPacket: Data,
+        fileId: String,
+        decryptEnabled: Bool,
+        crypto: DeviceCrypto,
+        firstFrameIndex: Int
+    ) -> [DecodedSlice] {
+        let bytes = [UInt8](rawPacket)
+        // Exclude trailing ProtocolFrame checksum byte from slice payload bounds!
+        let payloadEnd = max(9, bytes.count - 1)
+        let payloadLen = payloadEnd - 9
+        guard payloadLen >= 165 else { return [] }
+        let hasStridePad = (payloadLen % 166 == 0) || (payloadLen % 165 != 0)
+
+        var out: [DecodedSlice] = []
+        var i = 9
+        var frameOffset = 0
+
+        while payloadEnd - i >= 165 {
+            let seq = rawPacket.readU32LE(at: i)
+            i += 4
+            let flags = bytes[i]
+            i += 1
+            let dataEnd = i + 160
+            if dataEnd > payloadEnd { break }
+            var chunk = Data(bytes[i..<dataEnd])
+            i = dataEnd
+            if hasStridePad && i < payloadEnd {
+                i += 1 // optional 166-byte stride pad
+            }
+
+            if decryptEnabled, let plain = crypto.decryptChunk(fileId: fileId, sequence: seq, data: chunk) {
+                chunk = plain
+            }
+            let highlight = (flags == 0x01) ? (firstFrameIndex + frameOffset) * OfflineFileEntry.frameDurationMs : nil
+            out.append(DecodedSlice(sequence: seq, flags: flags, opusFrame: chunk, highlightMs: highlight))
+            frameOffset += 1
+        }
+        return out
+    }
+}
