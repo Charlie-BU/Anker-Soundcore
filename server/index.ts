@@ -367,15 +367,16 @@ function formatDeviceRow(d: Record<string, any>) {
 // ── Feishu OAuth & Token Refresh Mutex ──────────────────────────────────────
 
 const FEISHU_BASE = "https://open.feishu.cn/open-apis";
-const FEISHU_SCOPES = [
+export const FEISHU_SCOPES = [
   "minutes:minutes:readonly",
+  "minutes:minutes.basic:read",
   "minutes:minutes.search:read",
   "minutes:minutes.artifacts:read",
-  "minutes:minutes.media:read",
+  "minutes:minutes.media:export",
   "minutes:minutes.transcript:export",
+  "minutes:minutes.upload:write",
+  "minutes:permission:apply",
   "drive:drive",
-  "vc:note:read",
-  "docx:document:readonly",
   "offline_access",
 ].join(" ");
 

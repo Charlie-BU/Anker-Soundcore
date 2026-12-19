@@ -4,6 +4,7 @@ import {
   buildVhostEndpoint,
   escapeHtml,
   extractMinuteToken,
+  FEISHU_SCOPES,
   FEISHU_SIMPLE_UPLOAD_LIMIT,
   generateInviteCode,
   isDefaultRecordingTitle,
@@ -98,6 +99,9 @@ describe("soundbean-api contracts", () => {
     expect(isDefaultRecordingTitle("Q4 架构评审结论")).toBe(false);
     expect(isDefaultRecordingTitle("2026-12-19 Q4 架构评审")).toBe(false);
     expect(isDefaultRecordingTitle("录音 方案评审")).toBe(false);
+    expect(FEISHU_SCOPES).toContain("minutes:minutes.media:export");
+    expect(FEISHU_SCOPES).toContain("minutes:minutes.upload:write");
+    expect(FEISHU_SCOPES).not.toContain("minutes:minutes.media:read");
   });
 
   test("uploadBytesToFeishuDrive resolves root folder token and uses upload_all <= 20MB / 3-step chunked > 20MB", async () => {
