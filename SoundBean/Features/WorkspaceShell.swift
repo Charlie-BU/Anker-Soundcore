@@ -233,7 +233,7 @@ struct WorkspaceShell: View {
 
     private var macSidebarDeviceCard: some View {
         Button {
-            if workspace.ble.isConnected {
+            if workspace.ble.isConnected || workspace.isSoftApSessionActive {
                 workspace.selectedTab = .device
             } else {
                 workspace.isShowingScanner = true
@@ -242,13 +242,23 @@ struct WorkspaceShell: View {
             HStack(spacing: 11) {
                 BeanGlyph(state: workspace.glyphState, size: 40)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(workspace.ble.isConnected ? (workspace.ble.connectedDeviceName ?? "soundcore Work") : "未连接录音豆")
+                    Text(macSidebarDeviceTitle)
                         .font(Typo.controlStrong)
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
                     if workspace.ble.isConnected {
                         Text("豆 \(workspace.deviceInfo.displayBatteryPercent)% · \(workspace.deviceInfo.freeStorageLabel)")
                             .font(Typo.badge.monospacedDigit())
+                            .foregroundStyle(Palette.inkSecondary)
+                            .lineLimit(1)
+                    } else if workspace.isSoftApSessionActive {
+                        Text("蓝牙暂挂 · 完成后自动恢复")
+                            .font(Typo.badge)
+                            .foregroundStyle(Palette.accentText)
+                            .lineLimit(1)
+                    } else if workspace.isAutoReconnecting || workspace.ble.isConnecting {
+                        Text("正在自动恢复蓝牙连接…")
+                            .font(Typo.badge)
                             .foregroundStyle(Palette.inkSecondary)
                             .lineLimit(1)
                     } else {
@@ -268,6 +278,19 @@ struct WorkspaceShell: View {
             .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(TactilePressStyle())
+    }
+
+    private var macSidebarDeviceTitle: String {
+        if workspace.ble.isConnected {
+            return workspace.ble.connectedDeviceName ?? "soundcore Work"
+        }
+        if workspace.isSoftApSessionActive {
+            return "Wi-Fi 快传模式"
+        }
+        if workspace.isAutoReconnecting || workspace.ble.isConnecting {
+            return workspace.store.devices.first?.name ?? "正在重连录音豆"
+        }
+        return "未连接录音豆"
     }
 
     private func macSidebarGroupHeader(_ title: String) -> some View {

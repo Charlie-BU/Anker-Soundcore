@@ -134,18 +134,18 @@ enum DeviceCommands {
         ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x02)
     }
 
-    /// Wi-Fi WebSocket file request sent as uppercase HEX text (18 bytes, no checksum, trailing 0x1B).
+    /// Wi-Fi WebSocket file request sent as lowercase HEX text (18 bytes, no checksum, trailing 0x1B — matches Anker SDK & `toRadixString(16)`).
     static func wsFileRequestHex(fileId: UInt32, alreadyTransferred: UInt32 = 0) -> String {
         var frame = Data([0x08, 0xEE, 0x00, 0x00, 0x00, 0x1A, 0x07, 0x12, 0x00])
         frame.append(Data.u32LE(alreadyTransferred))
         frame.append(Data.u32LE(fileId))
         frame.append(0x1B)
-        return frame.hexString(uppercase: true)
+        return frame.hexString(uppercase: false)
     }
 
-    /// Wi-Fi WebSocket transfer-complete control frame sent as uppercase HEX text.
+    /// Wi-Fi WebSocket transfer-complete control frame sent as lowercase HEX text.
     static func wsTransferCompleteHex() -> String {
-        ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0A, payload: Data([0x01])).hexString(uppercase: true)
+        ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0A, payload: Data([0x01])).hexString(uppercase: false)
     }
 
     // ── Encryption Handshake (0x2E) ──────────────────────────────────────

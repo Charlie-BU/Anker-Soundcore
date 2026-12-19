@@ -47,22 +47,13 @@ struct LibraryView: View {
                         beanHeroCard
                         searchFieldBar
                         filterPillsBar
-                    } else {
-                        if workspace.ble.isConnected && !workspace.unpulledDeviceFiles.isEmpty {
-                            unpulledBanner
-                        }
-                        if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
-                            softApProgressCard
-                        }
                     }
 
-                    if !embeddedInSplit {
-                        if workspace.ble.isConnected && !workspace.unpulledDeviceFiles.isEmpty {
-                            unpulledBanner
-                        }
-                        if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
-                            softApProgressCard
-                        }
+                    if workspace.ble.isConnected && !workspace.unpulledDeviceFiles.isEmpty {
+                        unpulledBanner
+                    }
+                    if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
+                        SoftApProgressCard(workspace: workspace)
                     }
 
                     if filteredRecordings.isEmpty {
@@ -217,10 +208,14 @@ struct LibraryView: View {
                 BeanGlyph(state: workspace.glyphState, size: 54)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        Text(workspace.ble.isConnected ? (workspace.ble.connectedDeviceName ?? "soundcore Work") : "安克 AI 录音豆")
-                            .font(Typo.cardTitle)
-                            .foregroundStyle(Palette.ink)
-                            .lineLimit(1)
+                        Text(
+                            workspace.ble.isConnected
+                                ? (workspace.ble.connectedDeviceName ?? "soundcore Work")
+                                : (workspace.isSoftApSessionActive ? "Wi-Fi 快传模式" : "安克 AI 录音豆")
+                        )
+                        .font(Typo.cardTitle)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
                         Circle()
                             .fill(workspace.glyphState.statusColor)
                             .frame(width: 7.5, height: 7.5)
@@ -228,6 +223,16 @@ struct LibraryView: View {
                     if workspace.ble.isConnected {
                         Text("豆 \(workspace.deviceInfo.displayBatteryPercent)%\(workspace.deviceInfo.boxBattery.map { " · 舱 \($0)%" } ?? "") · \(workspace.deviceInfo.freeStorageLabel)")
                             .font(Typo.sublabel.monospacedDigit())
+                            .foregroundStyle(Palette.inkSecondary)
+                            .lineLimit(1)
+                    } else if workspace.isSoftApSessionActive {
+                        Text("蓝牙暂挂以释放 2.4GHz 射频 · 完成后自动恢复")
+                            .font(Typo.sublabel)
+                            .foregroundStyle(Palette.accentText)
+                            .lineLimit(1)
+                    } else if workspace.isAutoReconnecting || workspace.ble.isConnecting {
+                        Text("正在自动恢复蓝牙连接…")
+                            .font(Typo.sublabel)
                             .foregroundStyle(Palette.inkSecondary)
                             .lineLimit(1)
                     } else {
@@ -239,11 +244,11 @@ struct LibraryView: View {
                 }
                 Spacer(minLength: 6)
                 BeanButton(
-                    title: workspace.ble.isConnected ? "硬件" : "连接",
-                    variant: workspace.ble.isConnected ? .secondary : .primary,
+                    title: (workspace.ble.isConnected || workspace.isSoftApSessionActive) ? "硬件" : "连接",
+                    variant: (workspace.ble.isConnected || workspace.isSoftApSessionActive) ? .secondary : .primary,
                     size: .compact
                 ) {
-                    if workspace.ble.isConnected {
+                    if workspace.ble.isConnected || workspace.isSoftApSessionActive {
                         workspace.selectedTab = .device
                     } else {
                         workspace.isShowingScanner = true
@@ -299,47 +304,6 @@ struct LibraryView: View {
             }
         }
         .padding(14)
-        .cardSurface(radius: 13)
-    }
-
-    private var softApProgressCard: some View {
-        let p = workspace.softAp.progress
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Wi-Fi 高速快传", systemImage: "wifi")
-                    .font(Typo.cardTitle)
-                Spacer()
-                BeanButton(title: "取消", variant: .danger, size: .compact) {
-                    workspace.softAp.cancel()
-                }
-            }
-            Text(p.message)
-                .font(Typo.secondaryBody)
-                .foregroundStyle(Palette.inkSecondary)
-
-            if let ep = p.endpoint, p.phase == .awaitingJoin {
-                FlowRow(spacing: 8, lineSpacing: 8) {
-                    Text("热点：\(ep.ssid)")
-                        .font(Typo.monoCode)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    BeanButton(title: "复制密码", systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
-                        copyToPasteboard(ep.password)
-                        workspace.showNotice("已复制热点密码")
-                    }
-                    BeanButton(title: "已连接热点，开始传输", variant: .primary, size: .compact) {
-                        Task { @MainActor in await workspace.runBatchSoftApTransfer(endpoint: ep) }
-                    }
-                }
-            }
-
-            if p.phase == .transferring {
-                ProgressView(value: p.batchFraction)
-                    .tint(Palette.accent)
-            }
-        }
-        .padding(13)
         .cardSurface(radius: 13)
     }
 
@@ -533,4 +497,59 @@ struct LibraryView: View {
         f.dateFormat = "MM-dd HH:mm"
         return f
     }()
+}
+
+struct SoftApProgressCard: View {
+    @Bindable var workspace: BeanWorkspace
+
+    var body: some View {
+        let p = workspace.softAp.progress
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("Wi-Fi 高速快传", systemImage: "wifi")
+                    .font(Typo.cardTitle)
+                if p.phase == .openingSoftAp || p.phase == .connectingWebSocket {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                BeanButton(title: "取消", variant: .danger, size: .compact) {
+                    workspace.cancelBatchSoftAp()
+                }
+            }
+
+            Text(p.phase == .error ? (p.errorMessage ?? p.message) : p.message)
+                .font(Typo.secondaryBody)
+                .foregroundStyle(p.phase == .error ? Palette.danger : Palette.inkSecondary)
+
+            if let ep = p.endpoint, (p.phase == .awaitingJoin || p.phase == .error) {
+                FlowRow(spacing: 8, lineSpacing: 8) {
+                    Text("热点：\(ep.ssid)")
+                        .font(Typo.monoCode)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    BeanButton(title: "复制密码", systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
+                        copyToPasteboard(ep.password)
+                        workspace.showNotice("已复制热点密码")
+                    }
+                    BeanButton(
+                        title: p.phase == .error ? "重试传输" : "已连接热点，开始传输",
+                        systemImage: p.phase == .error ? "arrow.clockwise" : nil,
+                        variant: .primary,
+                        size: .compact
+                    ) {
+                        Task { @MainActor in await workspace.runBatchSoftApTransfer(endpoint: ep) }
+                    }
+                }
+            }
+
+            if p.phase == .transferring {
+                ProgressView(value: p.batchFraction)
+                    .tint(Palette.accent)
+            }
+        }
+        .padding(13)
+        .cardSurface(radius: 13)
+    }
 }

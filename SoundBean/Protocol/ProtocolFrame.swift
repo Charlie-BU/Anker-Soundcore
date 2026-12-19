@@ -41,7 +41,9 @@ enum ProtocolFrame {
             && data[offset + 3] == 0x00
     }
 
-    static let maxFrameLength = 8192
+    /// Maximum 16-bit `total_length` frame size (`UInt16.max` = 65,535 bytes).
+    /// Note: BLE GATT frames are <= 512 B, whereas Wi-Fi SoftAP WebSocket `1A/08` packets batch dozens of 166-B slices (> 8 KB).
+    static let maxFrameLength = 65_535
 
     /// Reassemble complete RX packets from a stream buffer, mutating `buffer` to drop consumed bytes.
     static func processBuffer(_ buffer: inout Data) -> [DecodedPacket] {

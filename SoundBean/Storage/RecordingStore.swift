@@ -475,20 +475,41 @@ final class RecordingStore {
     }
 
     func upsertDevice(_ device: SavedBeanDevice) {
-        if let idx = devices.firstIndex(where: {
-            (!$0.serialNumber.isEmpty && $0.serialNumber == device.serialNumber)
-                || ($0.peripheralId != nil && $0.peripheralId == device.peripheralId)
-        }) {
-            var merged = devices[idx]
+        let matchingIndices = devices.indices.filter { idx in
+            let existing = devices[idx]
+            let snMatch = !existing.serialNumber.isEmpty && !device.serialNumber.isEmpty
+                && existing.serialNumber.caseInsensitiveCompare(device.serialNumber) == .orderedSame
+            let idMatch = existing.peripheralId != nil && device.peripheralId != nil
+                && existing.peripheralId?.caseInsensitiveCompare(device.peripheralId ?? "") == .orderedSame
+            let macMatch = existing.bleMac != nil && device.bleMac != nil
+                && !(existing.bleMac?.isEmpty ?? true) && !(device.bleMac?.isEmpty ?? true)
+                && existing.bleMac?.caseInsensitiveCompare(device.bleMac ?? "") == .orderedSame
+            return snMatch || idMatch || macMatch
+        }
+
+        if let primaryIdx = matchingIndices.first {
+            var merged = devices[primaryIdx]
+            for extraIdx in matchingIndices.dropFirst() {
+                let extra = devices[extraIdx]
+                if merged.serialNumber.isEmpty && !extra.serialNumber.isEmpty { merged.serialNumber = extra.serialNumber }
+                if merged.peripheralId == nil { merged.peripheralId = extra.peripheralId }
+                if (merged.bleMac ?? "").isEmpty, let m = extra.bleMac, !m.isEmpty { merged.bleMac = m }
+                if (merged.firmware ?? "").isEmpty, let f = extra.firmware, !f.isEmpty { merged.firmware = f }
+                if (merged.accountId ?? "").isEmpty, let a = extra.accountId, !a.isEmpty { merged.accountId = a }
+                merged.hasBindingKey = merged.hasBindingKey || extra.hasBindingKey
+            }
             if !device.serialNumber.isEmpty { merged.serialNumber = device.serialNumber }
-            if let p = device.peripheralId { merged.peripheralId = p }
+            if let p = device.peripheralId, !p.isEmpty { merged.peripheralId = p }
             if let m = device.bleMac, !m.isEmpty { merged.bleMac = m }
             if !device.name.isEmpty { merged.name = device.name }
             if let f = device.firmware, !f.isEmpty { merged.firmware = f }
             if let a = device.accountId, !a.isEmpty { merged.accountId = a }
             merged.hasBindingKey = merged.hasBindingKey || device.hasBindingKey
             merged.updatedAt = device.updatedAt
-            devices[idx] = merged
+            devices[primaryIdx] = merged
+            for extraIdx in matchingIndices.dropFirst().reversed() {
+                devices.remove(at: extraIdx)
+            }
         } else {
             devices.insert(device, at: 0)
         }

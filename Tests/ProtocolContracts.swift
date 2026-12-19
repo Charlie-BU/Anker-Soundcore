@@ -51,11 +51,11 @@ enum ProtocolContractChecks {
 
         let wsReq = DeviceCommands.wsFileRequestHex(fileId: 0x11223344, alreadyTransferred: 0)
         try expect(wsReq.count == 36, "wsFileRequestHex must be 18 bytes (36 hex chars)")
-        try expect(wsReq.hasPrefix("08EE0000001A0712000000000044332211"), "wsFileRequestHex little-endian fileId")
-        try expect(wsReq.hasSuffix("1B"), "wsFileRequestHex trailing 0x1B marker")
+        try expect(wsReq.hasPrefix("08ee0000001a0712000000000044332211"), "wsFileRequestHex lowercase little-endian fileId")
+        try expect(wsReq.hasSuffix("1b"), "wsFileRequestHex lowercase trailing 0x1b marker")
 
         let wsDone = DeviceCommands.wsTransferCompleteHex()
-        try expect(wsDone == ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0A, payload: Data([0x01])).hexString(uppercase: true), "wsTransferCompleteHex")
+        try expect(wsDone == ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0A, payload: Data([0x01])).hexString(uppercase: false), "wsTransferCompleteHex lowercase")
 
         let findMyOn = DeviceCommands.setFindMy(enabled: true)
         try expect(ProtocolFrame.verifyChecksum(findMyOn) && findMyOn[5] == 0x10 && findMyOn[6] == 0xA2 && findMyOn[9] == 0x01, "10/A2 Find My ON")
@@ -83,6 +83,25 @@ enum ProtocolContractChecks {
         try expect(decoded[0].isSuccess && !decoded[0].isRejected && decoded[0].payload == Data([0x08]), "First packet valid")
         try expect(decoded[1].isRejected && !decoded[1].isSuccess, "0xFF single-byte payload must mark packet rejected even when status=0x01")
         try expect(stream.isEmpty, "Consumed buffer must be empty")
+
+        // Wi-Fi SoftAP WebSocket batches 100+ slices into a single >8KB 1A/08 frame (up to uint16 65,535 bytes)
+        var wifiBatchPayload = Data(capacity: 100 * 166)
+        for seq in 0..<100 {
+            wifiBatchPayload.append(Data.u32LE(UInt32(seq)))
+            wifiBatchPayload.append(seq == 42 ? 0x01 : 0x00)
+            wifiBatchPayload.append(Data(repeating: UInt8(seq & 0xFF), count: 160))
+            wifiBatchPayload.append(0x00)
+        }
+        let wifiLargePkt = buildRxPacket(cmdType: 0x1A, cmdId: 0x08, payload: wifiBatchPayload)
+        try expect(wifiLargePkt.count == 16_610, "100-slice Wi-Fi packet is 16,610 bytes (> 8192)")
+        var wifiStream = Data()
+        wifiStream.append(wifiLargePkt.prefix(9_000))
+        try expect(ProtocolFrame.processBuffer(&wifiStream).isEmpty, "Half-arrived 16KB Wi-Fi packet waits for tail")
+        wifiStream.append(wifiLargePkt.dropFirst(9_000))
+        let wifiDecoded = ProtocolFrame.processBuffer(&wifiStream)
+        try expect(wifiDecoded.count == 1 && wifiStream.isEmpty, "16.6KB Wi-Fi 1A/08 packet must reassemble without dropping")
+        let wifiSlices = TransportSliceParser.parseSlices(rawPacket: wifiDecoded[0].raw, fileId: "w1", decryptEnabled: false, crypto: DeviceCrypto(), firstFrameIndex: 0)
+        try expect(wifiSlices.count == 100 && wifiSlices[42].highlightMs == 42 * 20, "All 100 batched Wi-Fi slices parsed")
     }
 
     static func checkDeviceInfoAndFileSizing() throws {
@@ -370,9 +389,17 @@ enum ProtocolContractChecks {
     }
 
     static func checkSoftApWebSocketAndBesOta() throws {
-        // Subnet detection without TCP 443 probe
+        // Subnet detection & VPN utun* filtering without TCP 443 probe
         try expect(SoftApWebSocketCodec.sharesIPv4Subnet(deviceIP: "192.168.43.1", localIPs: ["10.0.0.5", "192.168.43.22"]), "Matching /24 subnet")
         try expect(!SoftApWebSocketCodec.sharesIPv4Subnet(deviceIP: "192.168.43.1", localIPs: ["192.168.43.1", "192.168.1.22"]), "Same IP or wrong /24 must be false")
+        let fakeIfaces = [
+            SoftApWebSocketCodec.LocalInterfaceAddress(name: "utun4", ip: "192.168.43.99"),
+            SoftApWebSocketCodec.LocalInterfaceAddress(name: "en0", ip: "192.168.43.18"),
+        ]
+        try expect(SoftApWebSocketCodec.matchingInterfaceName(deviceIP: "192.168.43.1", interfaces: fakeIfaces) == "en0", "matchingInterfaceName skips utun* and pins physical en0")
+        let fakeEp = WifiEndpoint(ssid: "WiFi-1", password: "1", ip: "192.168.43.1", port: 443)
+        try expect(SoftApExportProgress(phase: .error, endpoint: fakeEp).isActiveSession, "Retryable SoftAP error holds radio session")
+        try expect(!SoftApExportProgress(phase: .error, endpoint: nil).isActiveSession, "Pre-SoftAP error does not hold radio session")
 
         // Exact title-case OkHttp upgrade request (no Cache-Control, exact casing)
         let rfcKey = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -515,6 +542,12 @@ enum ProtocolContractChecks {
         try expect(adopted.id == canonicalId, "Local item must adopt canonical cloud UUID")
         try expect(adopted.speakerAliases["spk1"] == nil && adopted.speakerAliases["spk2"] == "Alice", "Empty alias tombstones stripped on authoritative sync")
         try expect(adopted.displayTranscriptText == "Alice：测试文本别名替换", "displayTranscriptText applies speaker aliases")
+
+        // SavedBeanDevice coalescing when cloud-synced SN row meets local peripheralId row
+        store.upsertDevice(SavedBeanDevice(serialNumber: "3200sn99", peripheralId: nil, bleMac: "F4:9D:8A:00:00:01", name: "CloudBean", firmware: "03.66", accountId: "acc1", hasBindingKey: true, updatedAt: .now))
+        store.upsertDevice(SavedBeanDevice(serialNumber: "", peripheralId: "AAAA-BBBB", bleMac: nil, name: "LocalBean", firmware: nil, accountId: nil, hasBindingKey: false, updatedAt: .now))
+        store.upsertDevice(SavedBeanDevice(serialNumber: "3200sn99", peripheralId: "AAAA-BBBB", bleMac: "F4:9D:8A:00:00:01", name: "MergedBean", firmware: "03.66", accountId: nil, hasBindingKey: false, updatedAt: .now))
+        try expect(store.devices.count == 1 && store.devices[0].serialNumber == "3200sn99" && store.devices[0].peripheralId == "AAAA-BBBB" && store.devices[0].hasBindingKey, "upsertDevice coalesces cloud SN row and local peripheralId row")
     }
 
     static func checkIntelligenceEngineContracts() throws {

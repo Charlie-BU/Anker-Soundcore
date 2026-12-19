@@ -147,7 +147,7 @@ final class BleFilePuller {
 
             // Wait up to 15s for file head (or early slices)
             let headDeadline = ContinuousClock.Instant.now + .seconds(15)
-            while !cancelled && !headArrived && received == 0 && ContinuousClock.Instant.now < headDeadline {
+            while !cancelled && transport.isConnected && !headArrived && received == 0 && ContinuousClock.Instant.now < headDeadline {
                 try await Task.sleep(for: .milliseconds(60))
             }
             if cancelled { throw BlePullError.cancelled }
@@ -157,7 +157,7 @@ final class BleFilePuller {
                 throw BlePullError.mismatchedHead(expected: file.fileId, actual: bad)
             }
 
-            while !cancelled && lastActivity.duration(to: .now) < inactivityTimeout {
+            while !cancelled && transport.isConnected && lastActivity.duration(to: .now) < inactivityTimeout {
                 if rejected || missingDecryptKey || mismatchedId != nil || doneArrived { break }
                 if expected > 0 && received >= expected { break }
                 try await Task.sleep(for: .milliseconds(75))

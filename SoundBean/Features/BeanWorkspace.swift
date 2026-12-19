@@ -104,6 +104,7 @@ final class BeanWorkspace {
     var isTranslatingIds: Set<String> = []
     var isPushingFeishuIds: Set<String> = []
     var isSyncingFeishu = false
+    var isAutoReconnecting = false
     var deviceLogLines: [String] = []
 
     // Standalone Microphone Capture (for Face-to-Face Communication when D3200 is not streaming)
@@ -115,6 +116,15 @@ final class BeanWorkspace {
     private var packetSubId: UUID?
     private var connSubId: UUID?
     private var bannerClearTask: Task<Void, Never>?
+    private var explicitUserDisconnect = false
+    private var isPerformingHandshake = false
+    private var handshakeGeneration: UInt64 = 0
+    private var lastSyncedDeviceSignature = ""
+    private var batteryKeepaliveTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var softApSubnetWatchTask: Task<Void, Never>?
+    private var pendingSoftApTargets: [OfflineFileEntry] = []
+    private var isRunningSoftApTransfer = false
 
     init(baseDirectory: URL? = nil, enableNetworkMonitor: Bool = true) {
         let recordingStore = RecordingStore(baseDirectory: baseDirectory)
@@ -181,14 +191,18 @@ final class BeanWorkspace {
         }
     }
 
+    var isSoftApSessionActive: Bool {
+        softAp.progress.isActiveSession
+    }
+
     var glyphState: BeanPresenceState {
         if isRecordingOnBean || realtimeStream.snapshot.active || isLocalMicStreaming {
             return .recording
         }
-        if !pullingFileIds.isEmpty || softAp.progress.phase == .transferring || syncEngine.isSyncing {
+        if !pullingFileIds.isEmpty || isSoftApSessionActive || syncEngine.isSyncing {
             return .syncing
         }
-        if ble.isConnecting || ble.isScanning {
+        if ble.isConnecting || ble.isScanning || isAutoReconnecting {
             return .scanning
         }
         return ble.isConnected ? .connected : .offline
@@ -197,14 +211,22 @@ final class BeanWorkspace {
     // MARK: - Wiring
 
     private func wireCallbacks() {
+        ble.onDeviceDiscovered = { [weak self] dev in
+            self?.handleDiscoveredDeviceForAutoReconnect(dev)
+        }
         packetSubId = ble.subscribePackets { [weak self] pkt in
             self?.handleBlePacket(pkt)
         }
         connSubId = ble.subscribeConnection { [weak self] connected in
             guard let self else { return }
+            self.handshakeGeneration &+= 1
+            let gen = self.handshakeGeneration
             if connected {
+                self.isAutoReconnecting = false
+                self.reconnectTask?.cancel()
+                self.reconnectTask = nil
                 Task { @MainActor in
-                    await self.performPostConnectHandshake()
+                    await self.performPostConnectHandshake(generation: gen)
                 }
             } else {
                 self.handleDisconnected()
@@ -267,69 +289,337 @@ final class BeanWorkspace {
 
     // MARK: - BLE Lifecycle & Handshake
 
-    func autoReconnectIfPossible() async {
-        guard !ble.isConnected, !ble.isConnecting,
-              let savedId = store.lastConnectedPeripheralId, !savedId.isEmpty else { return }
-        if ble.isSystemConnected(peripheralId: savedId) {
-            try? await connectToDevice(peripheralId: savedId, nameHint: store.devices.first?.name)
-        }
+    private var hasSavedBeanIdentity: Bool {
+        if let savedId = store.lastConnectedPeripheralId, !savedId.isEmpty { return true }
+        return store.devices.contains { ($0.peripheralId?.isEmpty == false) || ($0.bleMac?.isEmpty == false) }
     }
 
-    func connectToDevice(peripheralId: String, nameHint: String? = nil) async throws {
+    private func matchesSavedBean(_ dev: ScannedBeanDevice) -> Bool {
+        if let savedId = store.lastConnectedPeripheralId, !savedId.isEmpty,
+           dev.peripheralId.caseInsensitiveCompare(savedId) == .orderedSame {
+            return true
+        }
+        if store.devices.contains(where: { $0.peripheralId?.caseInsensitiveCompare(dev.peripheralId) == .orderedSame }) {
+            return true
+        }
+        if let mac = dev.macAddress, !mac.isEmpty,
+           store.devices.contains(where: { $0.bleMac?.caseInsensitiveCompare(mac) == .orderedSame }) {
+            return true
+        }
+        return false
+    }
+
+    func autoReconnectIfPossible() async {
+        guard !ble.isConnected, !ble.isConnecting, !explicitUserDisconnect, !isSoftApSessionActive else { return }
+        guard hasSavedBeanIdentity else { return }
+        if let savedId = store.lastConnectedPeripheralId, !savedId.isEmpty,
+           ble.isSystemConnected(peripheralId: savedId) {
+            try? await connectToDevice(peripheralId: savedId, nameHint: store.devices.first?.name)
+            return
+        }
+        scheduleAutoReconnect(immediate: true)
+    }
+
+    func connectToDevice(peripheralId: String, nameHint: String? = nil, cancelAutoReconnect: Bool = true) async throws {
+        explicitUserDisconnect = false
+        if cancelAutoReconnect {
+            isAutoReconnecting = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+        if softAp.progress.phase == .error {
+            softApSubnetWatchTask?.cancel()
+            softApSubnetWatchTask = nil
+            pendingSoftApTargets = []
+            softAp.cancel()
+        }
+        if let prevId = store.lastConnectedPeripheralId,
+           !prevId.isEmpty,
+           prevId.caseInsensitiveCompare(peripheralId) != .orderedSame {
+            deviceInfo = DeviceInfoModel()
+            deviceFiles = []
+            authStatus = .unknown
+        }
         try await ble.connect(peripheralId: peripheralId, displayNameHint: nameHint)
+        isAutoReconnecting = false
+        if cancelAutoReconnect {
+            reconnectTask = nil
+        }
         store.lastConnectedPeripheralId = peripheralId
+        if !deviceInfo.serialNumber.isEmpty {
+            store.upsertDevice(
+                SavedBeanDevice(
+                    serialNumber: deviceInfo.serialNumber,
+                    peripheralId: peripheralId,
+                    bleMac: deviceInfo.boxMac.isEmpty ? nil : deviceInfo.boxMac,
+                    name: ble.connectedDeviceName ?? nameHint ?? "soundcore Work",
+                    firmware: deviceInfo.firmwareVersion.isEmpty ? nil : deviceInfo.firmwareVersion,
+                    accountId: nil,
+                    hasBindingKey: authStatus == .authenticated,
+                    updatedAt: .now
+                )
+            )
+        }
+        errorBanner = nil
         isShowingScanner = false
     }
 
+    func disconnectFromUser() {
+        explicitUserDisconnect = true
+        isAutoReconnecting = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        stopBatteryKeepaliveTask()
+        ble.disconnect()
+    }
+
+    private func handleDiscoveredDeviceForAutoReconnect(_ dev: ScannedBeanDevice) {
+        guard isAutoReconnecting,
+              !isShowingScanner,
+              !explicitUserDisconnect,
+              !isSoftApSessionActive,
+              !ble.isConnected,
+              !ble.isConnecting,
+              matchesSavedBean(dev) else { return }
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.ble.stopScan()
+            try? await self.connectToDevice(
+                peripheralId: dev.peripheralId,
+                nameHint: dev.displayName,
+                cancelAutoReconnect: false
+            )
+            self.reconnectTask = nil
+            if self.ble.isConnected {
+                self.isAutoReconnecting = false
+            } else if !self.explicitUserDisconnect && !self.isSoftApSessionActive {
+                self.isAutoReconnecting = false
+                self.scheduleAutoReconnect(immediate: false)
+            } else {
+                self.isAutoReconnecting = false
+            }
+        }
+    }
+
+    private func scheduleAutoReconnect(immediate: Bool) {
+        guard !explicitUserDisconnect, !isSoftApSessionActive, !ble.isConnected, hasSavedBeanIdentity else { return }
+        if isAutoReconnecting && reconnectTask != nil { return }
+        reconnectTask?.cancel()
+        isAutoReconnecting = true
+        reconnectTask = Task { @MainActor [weak self] in
+            let delays: [Double] = immediate ? [0.2, 3.0, 6.0, 12.0, 20.0] : [1.8, 4.0, 8.0, 15.0, 25.0]
+            for delay in delays {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                if self.ble.isConnected || self.explicitUserDisconnect || self.isSoftApSessionActive {
+                    self.isAutoReconnecting = false
+                    self.reconnectTask = nil
+                    return
+                }
+                if self.isShowingScanner || self.ble.isConnecting {
+                    continue
+                }
+                if let savedId = self.store.lastConnectedPeripheralId, !savedId.isEmpty,
+                   self.ble.isSystemConnected(peripheralId: savedId) {
+                    try? await self.connectToDevice(
+                        peripheralId: savedId,
+                        nameHint: self.store.devices.first?.name,
+                        cancelAutoReconnect: false
+                    )
+                    if self.ble.isConnected {
+                        self.isAutoReconnecting = false
+                        self.reconnectTask = nil
+                        return
+                    }
+                }
+                try? await self.ble.startScan(timeoutSeconds: 8)
+                try? await Task.sleep(for: .seconds(8.4))
+                guard !Task.isCancelled else { return }
+                if self.ble.isConnected {
+                    self.isAutoReconnecting = false
+                    self.reconnectTask = nil
+                    return
+                }
+            }
+            self?.isAutoReconnecting = false
+            self?.reconnectTask = nil
+        }
+    }
+
     private func handleDisconnected() {
-        encryptionReady = false
+        isPerformingHandshake = false
+        stopBatteryKeepaliveTask()
+        lastSyncedDeviceSignature = ""
         isRecordingOnBean = false
         recordingStartedAt = nil
         #if os(iOS)
         RecordingLiveActivityManager.stop()
         #endif
-        let softApBusy = softAp.progress.phase == .awaitingJoin
-            || softAp.progress.phase == .connectingWebSocket
-            || softAp.progress.phase == .transferring
-        if !softApBusy {
+        if !isSoftApSessionActive {
+            encryptionReady = false
             crypto.resetSession()
         }
         realtimeStream.onRecordingStopped(settle: .milliseconds(300))
+        if !explicitUserDisconnect && !isSoftApSessionActive {
+            scheduleAutoReconnect(immediate: false)
+        }
     }
 
-    private func performPostConnectHandshake() async {
+    private func sendAndWaitPacket(
+        _ frame: Data,
+        timeout: Duration = .milliseconds(2500),
+        matching: @escaping @MainActor (DecodedPacket) -> Bool
+    ) async -> DecodedPacket? {
+        guard ble.isConnected else { return nil }
+        @MainActor final class PacketWaitBox {
+            private var done = false
+            private var earlyResult: DecodedPacket??
+            private var continuation: CheckedContinuation<DecodedPacket?, Never>?
+
+            func attach(_ cont: CheckedContinuation<DecodedPacket?, Never>) {
+                if done {
+                    cont.resume(returning: earlyResult ?? nil)
+                } else {
+                    continuation = cont
+                }
+            }
+
+            func finish(_ packet: DecodedPacket?) {
+                guard !done else { return }
+                done = true
+                if let cont = continuation {
+                    continuation = nil
+                    cont.resume(returning: packet)
+                } else {
+                    earlyResult = packet
+                }
+            }
+        }
+
+        let box = PacketWaitBox()
+        let subId = ble.subscribePackets { pkt in
+            if matching(pkt) {
+                box.finish(pkt)
+            }
+        }
+        defer { ble.unsubscribePackets(subId) }
+
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: timeout)
+            box.finish(nil)
+        }
+        defer { timeoutTask.cancel() }
+
+        let result = await withCheckedContinuation { cont in
+            box.attach(cont)
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    box.finish(nil)
+                    return
+                }
+                do {
+                    try await self.ble.writeFrame(frame)
+                } catch {
+                    box.finish(nil)
+                }
+            }
+        }
+        await Task.yield()
+        return result
+    }
+
+    @discardableResult
+    func ensureEncryptionSession(timeout: Duration = .seconds(3)) async -> Bool {
+        if encryptionReady && crypto.hasSession { return true }
+        guard ble.isConnected else { return false }
+        let appPub = crypto.ensureKeyPair()
+        _ = await sendAndWaitPacket(
+            DeviceCommands.notifyEncryptPublicKey(appPub),
+            timeout: timeout
+        ) { pkt in
+            pkt.cmdType == RxCmd.encryptType && pkt.cmdId == RxCmd.encryptHandshakeId
+        }
+        return encryptionReady && crypto.hasSession
+    }
+
+    private func startBatteryKeepaliveTask() {
+        stopBatteryKeepaliveTask()
+        batteryKeepaliveTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled, let self else { break }
+                guard self.ble.isConnected,
+                      !self.isPerformingHandshake,
+                      self.pullingFileIds.isEmpty,
+                      !self.isSoftApSessionActive,
+                      !self.otaUpdater.isUpdating,
+                      !self.realtimeStream.snapshot.active else { continue }
+                try? await self.ble.writeFrame(DeviceCommands.getDeviceInfo())
+            }
+        }
+    }
+
+    private func stopBatteryKeepaliveTask() {
+        batteryKeepaliveTask?.cancel()
+        batteryKeepaliveTask = nil
+    }
+
+    private func performPostConnectHandshake(generation: UInt64) async {
+        isPerformingHandshake = true
+        defer {
+            if handshakeGeneration == generation {
+                isPerformingHandshake = false
+            }
+        }
         crypto.resetSession()
+        encryptionReady = false
         realtimeStream.attach()
 
-        // 1. Read 01/01 first (works even pre-0B/8B on most firmwares so we know SN!)
-        try? await ble.writeFrame(DeviceCommands.getDeviceInfo())
-        try? await Task.sleep(for: .milliseconds(160))
+        // Allow GATT CCCD notification state to settle before issuing the first D3200 command (`PROTOCOL.md §4.1`).
+        try? await Task.sleep(for: .milliseconds(250))
+        guard ble.isConnected, handshakeGeneration == generation else { return }
 
-        // 2. Authenticate 0B/8B if we already hold a binding key in Keychain (or synced from Railway!)
-        await send0B8BAuthIfAvailable()
-        try? await Task.sleep(for: .milliseconds(160))
+        // 1. Read 01/01 first so serialNumber, firmware, battery, and storage are known before 0B/8B key lookup.
+        _ = await sendAndWaitPacket(DeviceCommands.getDeviceInfo(), timeout: .milliseconds(2200)) { pkt in
+            pkt.cmdType == RxCmd.deviceInfoType && pkt.cmdId == RxCmd.deviceInfoId
+        }
+        guard ble.isConnected, handshakeGeneration == generation else { return }
 
-        // 3. Sync UTC clock & timezone (01/A6)
+        // 2. Authenticate 0B/8B sequentially if we hold a binding key locally or synced from Railway.
+        try? await Task.sleep(for: .milliseconds(180))
+        await send0B8BAuthIfAvailable(waitResponse: true)
+        guard ble.isConnected, handshakeGeneration == generation else { return }
+
+        if !deviceInfo.hasIdentity {
+            try? await Task.sleep(for: .milliseconds(160))
+            _ = await sendAndWaitPacket(DeviceCommands.getDeviceInfo(), timeout: .milliseconds(2000)) { pkt in
+                pkt.cmdType == RxCmd.deviceInfoType && pkt.cmdId == RxCmd.deviceInfoId
+            }
+            guard ble.isConnected, handshakeGeneration == generation else { return }
+        }
+
+        // 3. Establish 2E/01 ECDH session key for offline/Wi-Fi file decryption (`PROTOCOL.md §4.2`).
+        try? await Task.sleep(for: .milliseconds(180))
+        _ = await ensureEncryptionSession(timeout: .seconds(3))
+        guard ble.isConnected, handshakeGeneration == generation else { return }
+
+        // 4. Sync UTC clock & timezone (01/A6). NOTE: Never send `1A/0F 00` on BLE GATT — it switches D3200 to Android Classic SPP!
+        try? await Task.sleep(for: .milliseconds(180))
         try? await ble.writeFrame(DeviceCommands.syncTime())
-        try? await Task.sleep(for: .milliseconds(120))
 
-        // 4. Establish 2E/01 ECDH session key for file decryption
-        let appPub = crypto.ensureKeyPair()
-        try? await ble.writeFrame(DeviceCommands.notifyEncryptPublicKey(appPub))
-        try? await Task.sleep(for: .milliseconds(160))
-
-        // 5. Enable BT transport status & list offline files (`1B/0E`)
-        #if os(iOS)
-        let isIOS = true
-        #else
-        let isIOS = false
-        #endif
-        try? await ble.writeFrame(DeviceCommands.startBtTransport(isIOS: isIOS))
-        try? await Task.sleep(for: .milliseconds(100))
-        await refreshDeviceFiles()
+        // 5. List offline files (`1B/0E`) and start 15s keepalive battery poll.
+        try? await Task.sleep(for: .milliseconds(200))
+        guard ble.isConnected, handshakeGeneration == generation else { return }
+        _ = await sendAndWaitPacket(DeviceCommands.listFilesWithEndTime(page: 0), timeout: .milliseconds(2500)) { pkt in
+            (pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt) && pkt.cmdId == RxCmd.fileListId
+        }
+        if ble.isConnected, handshakeGeneration == generation {
+            startBatteryKeepaliveTask()
+        }
     }
 
-    func send0B8BAuthIfAvailable() async {
+    func send0B8BAuthIfAvailable(waitResponse: Bool = false) async {
         let sn = deviceInfo.serialNumber.isEmpty ? store.lastConnectedSerialNumber : deviceInfo.serialNumber
         let creds = KeychainStore.loadDeviceAuth(serialNumber: sn, appSupportDirectory: store.baseDirectory)
         guard let creds, let bindingKey = creds.bindingKey else {
@@ -338,11 +628,17 @@ final class BeanWorkspace {
         }
         if let email = creds.email, !email.isEmpty {
             try? await ble.writeFrame(DeviceCommands.sendAccount(email: email))
-            try? await Task.sleep(for: .milliseconds(80))
+            try? await Task.sleep(for: .milliseconds(150))
         }
         if let authPayload = DeviceCrypto.buildAuthPayload(accountId: creds.accountId, bindingKey: bindingKey) {
-            try? await ble.writeFrame(DeviceCommands.authenticate(authPayload))
-            ble.log("已发送 0B/8B 独立会话鉴权 (\(creds.accountId.prefix(8))…)")
+            ble.log("正在发送 0B/8B 独立会话鉴权 (\(creds.accountId.prefix(8))…)")
+            if waitResponse {
+                _ = await sendAndWaitPacket(DeviceCommands.authenticate(authPayload), timeout: .milliseconds(2500)) { pkt in
+                    pkt.cmdType == RxCmd.bindType && pkt.cmdId == RxCmd.authResultId
+                }
+            } else {
+                try? await ble.writeFrame(DeviceCommands.authenticate(authPayload))
+            }
         }
     }
 
@@ -433,15 +729,18 @@ final class BeanWorkspace {
             if code == 0x00 {
                 authStatus = .authenticated
                 ble.log("0B/8B 会话鉴权通过")
-                Task { @MainActor in
-                    if !self.deviceInfo.hasIdentity {
-                        try? await self.ble.writeFrame(DeviceCommands.getDeviceInfo())
-                        try? await Task.sleep(for: .milliseconds(100))
+                // Only run standalone post-auth refresh when triggered outside `performPostConnectHandshake`!
+                if !isPerformingHandshake {
+                    Task { @MainActor in
+                        if !self.deviceInfo.hasIdentity {
+                            _ = await self.sendAndWaitPacket(DeviceCommands.getDeviceInfo(), timeout: .milliseconds(2000)) {
+                                $0.cmdType == RxCmd.deviceInfoType && $0.cmdId == RxCmd.deviceInfoId
+                            }
+                        }
+                        _ = await self.ensureEncryptionSession(timeout: .seconds(3))
+                        try? await Task.sleep(for: .milliseconds(150))
+                        await self.refreshDeviceFiles()
                     }
-                    let pub = self.crypto.ensureKeyPair()
-                    try? await self.ble.writeFrame(DeviceCommands.notifyEncryptPublicKey(pub))
-                    try? await Task.sleep(for: .milliseconds(100))
-                    await self.refreshDeviceFiles()
                 }
             } else {
                 authStatus = .failed
@@ -464,20 +763,36 @@ final class BeanWorkspace {
             deviceInfo = parsed
             isRecordingOnBean = parsed.recording
             if !parsed.serialNumber.isEmpty {
-                store.lastConnectedSerialNumber = parsed.serialNumber
                 let existingAuth = KeychainStore.loadDeviceAuth(serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
-                // Promote any pre-connect `"default"` key under the newly discovered serialNumber as well.
-                if let existingAuth {
-                    KeychainStore.saveDeviceAuth(existingAuth, serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
-                }
-                Task { @MainActor in
-                    await self.syncEngine.syncDeviceVaultNow(
-                        serialNumber: parsed.serialNumber,
-                        bleMac: parsed.boxMac,
-                        name: self.ble.connectedDeviceName ?? "soundcore Work",
-                        firmware: parsed.firmwareVersion,
-                        auth: existingAuth
+                let sig = "\(parsed.serialNumber)|\(ble.connectedDeviceId ?? "")|\(parsed.boxMac)|\(parsed.firmwareVersion)|\(existingAuth?.accountId ?? "")|\(existingAuth?.bindingKeyHex.prefix(8) ?? "")"
+                if sig != lastSyncedDeviceSignature {
+                    lastSyncedDeviceSignature = sig
+                    store.lastConnectedSerialNumber = parsed.serialNumber
+                    // Promote any pre-connect `"default"` key under the newly discovered serialNumber as well.
+                    if let existingAuth {
+                        KeychainStore.saveDeviceAuth(existingAuth, serialNumber: parsed.serialNumber, appSupportDirectory: store.baseDirectory)
+                    }
+                    store.upsertDevice(
+                        SavedBeanDevice(
+                            serialNumber: parsed.serialNumber,
+                            peripheralId: ble.connectedDeviceId,
+                            bleMac: parsed.boxMac.isEmpty ? nil : parsed.boxMac,
+                            name: ble.connectedDeviceName ?? "soundcore Work",
+                            firmware: parsed.firmwareVersion.isEmpty ? nil : parsed.firmwareVersion,
+                            accountId: existingAuth?.accountId,
+                            hasBindingKey: existingAuth?.isValid == true,
+                            updatedAt: .now
+                        )
                     )
+                    Task { @MainActor in
+                        await self.syncEngine.syncDeviceVaultNow(
+                            serialNumber: parsed.serialNumber,
+                            bleMac: parsed.boxMac,
+                            name: self.ble.connectedDeviceName ?? "soundcore Work",
+                            firmware: parsed.firmwareVersion,
+                            auth: existingAuth
+                        )
+                    }
                 }
             }
 
@@ -899,6 +1214,9 @@ final class BeanWorkspace {
 
     func pullSingleDeviceFile(_ file: OfflineFileEntry, deleteFromBeanAfterVerify: Bool = false) async {
         guard !pullingFileIds.contains(file.fileId) else { return }
+        if ble.isConnected && (!encryptionReady || !crypto.hasSession) {
+            _ = await ensureEncryptionSession(timeout: .seconds(3))
+        }
         pullingFileIds.insert(file.fileId)
         pullProgressByFileId[file.fileId] = 0
         defer {
@@ -932,33 +1250,102 @@ final class BeanWorkspace {
     }
 
     func openBatchSoftAp() async {
-        guard !unpulledDeviceFiles.isEmpty || !deviceFiles.isEmpty else {
+        let targets = unpulledDeviceFiles.isEmpty ? deviceFiles : unpulledDeviceFiles
+        guard !targets.isEmpty else {
             showNotice("录音豆上没有待导出的离线录音。")
             return
         }
+        guard !isRecordingOnBean else {
+            showError("录音豆正在录音中，请先停止录音后再启动 Wi-Fi 快传。")
+            return
+        }
+        if ble.isConnected && (!encryptionReady || !crypto.hasSession) {
+            let ready = await ensureEncryptionSession(timeout: .seconds(4))
+            if !ready {
+                showError(SoftApError.decryptionKeyUnavailable.localizedDescription)
+                return
+            }
+        }
+        pendingSoftApTargets = targets
+        softApSubnetWatchTask?.cancel()
+        softApSubnetWatchTask = nil
+        errorBanner = nil
+
         do {
-            let ep = try await softAp.openSoftAp()
+            let ep = try await softAp.openSoftAp { [weak self] in
+                guard let self else { return }
+                // Match Anker SDK `handleConfigSuccess()`: release BLE radio so D3200 2.4 GHz SoftAP boots without RF contention.
+                self.isAutoReconnecting = false
+                self.reconnectTask?.cancel()
+                self.reconnectTask = nil
+                self.stopBatteryKeepaliveTask()
+                self.ble.log("已收到 1A/05 热点配置，主动挂起 BLE 以释放 2.4GHz 射频切换 Wi-Fi SoftAP")
+                self.ble.disconnect()
+            }
+            copyToPasteboard(ep.password)
+            showNotice("热点「\(ep.ssid)」已就绪，密码已自动复制，连接后将自动开始传输。")
             if softAp.isOnSoftApSubnet(ep) {
                 await runBatchSoftApTransfer(endpoint: ep)
+            } else {
+                startSoftApSubnetWatcher(endpoint: ep)
             }
+        } catch SoftApError.cancelled {
+            pendingSoftApTargets = []
         } catch {
+            pendingSoftApTargets = []
             showError(error.localizedDescription)
         }
     }
 
-    func runBatchSoftApTransfer(endpoint: WifiEndpoint) async {
-        let targets = unpulledDeviceFiles.isEmpty ? deviceFiles : unpulledDeviceFiles
-        guard !targets.isEmpty else { return }
-        do {
-            let pulledList = try await softAp.transferFiles(endpoint: endpoint, files: targets)
-            var savedIds: [String] = []
-            for res in pulledList {
-                if let entry = targets.first(where: { $0.fileId == res.fileId }) {
-                    let item = ingestPulledResult(res, entry: entry)
-                    savedIds.append(item.id)
+    private func startSoftApSubnetWatcher(endpoint: WifiEndpoint) {
+        softApSubnetWatchTask?.cancel()
+        softApSubnetWatchTask = Task { @MainActor [weak self] in
+            let deadline = ContinuousClock.Instant.now + .seconds(180)
+            while !Task.isCancelled && ContinuousClock.Instant.now < deadline {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled, let self else { return }
+                guard self.softAp.progress.phase == .awaitingJoin else { return }
+                if self.softAp.isOnSoftApSubnet(endpoint) {
+                    await self.runBatchSoftApTransfer(endpoint: endpoint)
+                    return
                 }
             }
-            showNotice("Wi-Fi 高速导出完成（共 \(savedIds.count) 条录音）")
+        }
+    }
+
+    func runBatchSoftApTransfer(endpoint: WifiEndpoint) async {
+        guard !isRunningSoftApTransfer else { return }
+        let targets = !pendingSoftApTargets.isEmpty
+            ? pendingSoftApTargets
+            : (unpulledDeviceFiles.isEmpty ? deviceFiles : unpulledDeviceFiles)
+        guard !targets.isEmpty else {
+            showError("未找到待导出的离线录音清单，请取消后重新连接蓝牙。")
+            return
+        }
+        softApSubnetWatchTask?.cancel()
+        softApSubnetWatchTask = nil
+        isRunningSoftApTransfer = true
+        errorBanner = nil
+        defer { isRunningSoftApTransfer = false }
+
+        var savedIds: [String] = []
+        do {
+            _ = try await softAp.transferFiles(endpoint: endpoint, files: targets) { [weak self] res in
+                guard let self else { return }
+                if let entry = targets.first(where: { $0.fileId == res.fileId }) {
+                    let item = self.ingestPulledResult(res, entry: entry)
+                    savedIds.append(item.id)
+                }
+                self.pendingSoftApTargets.removeAll { $0.fileId == res.fileId }
+            }
+            guard softAp.progress.phase == .done else { return }
+            pendingSoftApTargets = []
+            if let firstId = savedIds.first, selectedTab == .library, selectedRecordingId == nil {
+                selectedRecordingId = firstId
+            }
+            showNotice("Wi-Fi 高速导出完成（共 \(savedIds.count) 条录音），正在自动恢复蓝牙连接…")
+            scheduleAutoReconnect(immediate: false)
+
             if store.preferences.autoTranscribeAfterPull {
                 for id in savedIds.prefix(3) {
                     await transcribeRecording(id)
@@ -967,8 +1354,26 @@ final class BeanWorkspace {
             if store.preferences.autoCloudSync {
                 await syncEngine.syncNow()
             }
+        } catch let SoftApError.notJoinedHotspot(ssid, _) {
+            showError("尚未检测到接入热点「\(ssid)」（密码已复制），在系统 Wi-Fi 中连接后将自动开始。")
+            startSoftApSubnetWatcher(endpoint: endpoint)
+        } catch SoftApError.cancelled {
+            pendingSoftApTargets = []
         } catch {
             showError(error.localizedDescription)
+            if !savedIds.isEmpty && store.preferences.autoCloudSync {
+                Task { @MainActor in await self.syncEngine.syncNow() }
+            }
+        }
+    }
+
+    func cancelBatchSoftAp() {
+        softApSubnetWatchTask?.cancel()
+        softApSubnetWatchTask = nil
+        pendingSoftApTargets = []
+        softAp.cancel()
+        if !ble.isConnected && !explicitUserDisconnect {
+            scheduleAutoReconnect(immediate: false)
         }
     }
 

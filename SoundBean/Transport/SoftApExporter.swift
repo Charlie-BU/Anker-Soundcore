@@ -30,6 +30,17 @@ struct SoftApExportProgress: Sendable, Equatable {
     var completedCount: Int = 0
     var errorMessage: String?
 
+    var isActiveSession: Bool {
+        switch phase {
+        case .openingSoftAp, .awaitingJoin, .connectingWebSocket, .transferring:
+            return true
+        case .error:
+            return endpoint != nil
+        case .idle, .done:
+            return false
+        }
+    }
+
     var fileFraction: Double {
         guard bytesExpected > 0 else { return 0 }
         return min(1.0, max(0.0, Double(bytesReceived) / Double(bytesExpected)))
@@ -52,6 +63,11 @@ enum SoftApWebSocketCodec {
         let payload: Data
     }
 
+    struct LocalInterfaceAddress: Sendable, Equatable {
+        let name: String
+        let ip: String
+    }
+
     /// Checks whether any local IPv4 interface is on the recorder's `/24` SoftAP subnet without probing TCP 443.
     static func sharesIPv4Subnet(deviceIP: String, localIPs: [String]) -> Bool {
         guard let target = parseIPv4(deviceIP) else { return false }
@@ -59,6 +75,19 @@ enum SoftApWebSocketCodec {
             guard let local = parseIPv4(candidate) else { return false }
             return local.0 == target.0 && local.1 == target.1 && local.2 == target.2 && local.3 != target.3
         }
+    }
+
+    /// Returns the BSD interface name (e.g. `"en0"`) whose IPv4 address sits on `deviceIP`'s `/24` subnet,
+    /// ignoring `utun*` VPN/proxy tunnel interfaces.
+    static func matchingInterfaceName(deviceIP: String, interfaces: [LocalInterfaceAddress] = localIPv4Interfaces()) -> String? {
+        guard let target = parseIPv4(deviceIP) else { return nil }
+        for item in interfaces where !item.name.hasPrefix("utun") {
+            guard let local = parseIPv4(item.ip) else { continue }
+            if local.0 == target.0 && local.1 == target.1 && local.2 == target.2 && local.3 != target.3 {
+                return item.name
+            }
+        }
+        return nil
     }
 
     static func parseIPv4(_ ip: String) -> (UInt8, UInt8, UInt8, UInt8)? {
@@ -71,18 +100,23 @@ enum SoftApWebSocketCodec {
         return (a, b, c, d)
     }
 
-    static func localIPv4Addresses() -> [String] {
+    static func localIPv4Interfaces() -> [LocalInterfaceAddress] {
         var pointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
         defer { freeifaddrs(first) }
 
-        var addresses: [String] = []
+        var results: [LocalInterfaceAddress] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let addr = cursor?.pointee {
             defer { cursor = addr.ifa_next }
             guard let sa = addr.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
             let flags = Int32(addr.ifa_flags)
             guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+
+            let ifName: String = {
+                guard let cName = addr.ifa_name else { return "" }
+                return String(cString: cName)
+            }()
 
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let result = getnameinfo(
@@ -97,10 +131,16 @@ enum SoftApWebSocketCodec {
             if result == 0 {
                 let bytes = host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
                 let str = String(decoding: bytes, as: UTF8.self)
-                if !str.isEmpty { addresses.append(str) }
+                if !str.isEmpty {
+                    results.append(LocalInterfaceAddress(name: ifName, ip: str))
+                }
             }
         }
-        return addresses
+        return results
+    }
+
+    static func localIPv4Addresses() -> [String] {
+        localIPv4Interfaces().filter { !$0.name.hasPrefix("utun") }.map(\.ip)
     }
 
     /// Emits byte-for-byte title-case HTTP/1.1 WebSocket upgrade headers matching OkHttp `3.12.13.18`
@@ -253,34 +293,40 @@ enum SoftApError: LocalizedError {
     case rejectedByDevice
     case decryptionKeyUnavailable
     case configTimedOut
+    case notJoinedHotspot(ssid: String, deviceIP: String)
     case upgradeFailed(String)
     case mismatchedHead(expected: UInt32, actual: UInt32)
     case fileMissingOnDevice(UInt32)
     case emptyReceive(ssid: String, fileId: UInt32)
+    case incompleteTransfer(received: Int, expected: Int)
 
     var errorDescription: String? {
         switch self {
         case .cancelled:
             return "已取消 Wi-Fi 批量导出"
         case .rejectedByDevice:
-            return "录音豆拒绝开启 Wi-Fi 热点（请确认已完成 0B/8B 绑定鉴权且未处于录音中）"
+            return "录音豆拒绝导出请求（请确认已完成 0B/8B 绑定鉴权且未处于录音中）"
         case .decryptionKeyUnavailable:
-            return "加密会话密钥（2E/01）未就绪，请先保持蓝牙连接完成握手后再启动 Wi-Fi 快传。"
+            return "加密会话密钥（2E/01）未就绪，请重新连接蓝牙后再启动 Wi-Fi 快传。"
         case .configTimedOut:
-            return "等待录音豆热点配置（1A/05）超时，请保持蓝牙连接后重试。"
+            return "等待录音豆热点配置（1A/05）超时，请靠近录音豆并保持蓝牙连接后重试。"
+        case .notJoinedHotspot(let ssid, let deviceIP):
+            return "尚未检测到本机接入录音豆热点「\(ssid)」（目标网段 \(deviceIP)），请先在系统 Wi-Fi 中连接该热点后再试。"
         case .upgradeFailed(let detail):
-            return "录音豆 WebSocket 握手失败：\(detail)"
+            return "录音豆高速通道连接失败：\(detail)"
         case .mismatchedHead(let expected, let actual):
             return "录音豆返回了其他文件（\(actual)）而非 \(expected)，请停止录音后重试。"
         case .fileMissingOnDevice(let id):
             return "录音豆上不存在文件 \(id)。"
         case .emptyReceive(let ssid, let id):
-            return "未收到文件 \(id) 的数据，请确认已连接热点「\(ssid)」。"
+            return "未收到文件 \(id) 的数据，请确认已保持连接热点「\(ssid)」，可点击重试。"
+        case .incompleteTransfer(let received, let expected):
+            return "Wi-Fi 导出中断（已收 \(received) / \(expected) 字节），请确认仍连接录音豆热点后点击重试。"
         }
     }
 }
 
-/// Manages the D3200 Wi-Fi SoftAP lifecycle, subnet detection, custom OkHttp TLS WebSocket session,
+/// Manages the D3200 Wi-Fi SoftAP lifecycle, single-radio BLE handoff, interface-pinned OkHttp TLS WebSocket session,
 /// UDP `:32003` keepalive, and multi-file decrypted Opus -> Ogg/CAF batch transfer.
 @MainActor
 @Observable
@@ -297,6 +343,8 @@ final class SoftApExporter {
     private var wsConnection: NWConnection?
     private var udpConnection: NWConnection?
     private var udpTask: Task<Void, Never>?
+    private var wsPingTask: Task<Void, Never>?
+    private var wsReadTask: Task<Void, Never>?
 
     init(transport: BleTransport, crypto: DeviceCrypto, recordingsDirectory: URL) {
         self.transport = transport
@@ -305,10 +353,7 @@ final class SoftApExporter {
     }
 
     func isOnSoftApSubnet(_ endpoint: WifiEndpoint) -> Bool {
-        SoftApWebSocketCodec.sharesIPv4Subnet(
-            deviceIP: endpoint.ip,
-            localIPs: SoftApWebSocketCodec.localIPv4Addresses()
-        )
+        SoftApWebSocketCodec.matchingInterfaceName(deviceIP: endpoint.ip) != nil
     }
 
     /// Best-effort iOS `NEHotspotConfigurationManager` auto-join (gracefully returns `false` under free Personal Team signing).
@@ -327,12 +372,18 @@ final class SoftApExporter {
         #endif
     }
 
-    func openSoftAp(timeout: Duration = .seconds(40), startupDelay: Duration = softApStartupDelay) async throws -> WifiEndpoint {
+    /// Sends `1A/05` SoftAP credentials over BLE, invokes `onConfigured` (which disconnects BLE cleanly so the D3200's
+    /// shared 2.4 GHz radio can switch to Wi-Fi SoftAP mode without contention), and waits 10s for the WSS listener to boot.
+    func openSoftAp(
+        timeout: Duration = .seconds(40),
+        startupDelay: Duration = softApStartupDelay,
+        onConfigured: (@MainActor () async -> Void)? = nil
+    ) async throws -> WifiEndpoint {
         cancelled = false
         let creds = WifiEndpoint.generateCredentials()
         progress = SoftApExportProgress(
             phase: .openingSoftAp,
-            message: "正在开启录音豆 Wi-Fi 热点…"
+            message: "正在通知录音豆开启 Wi-Fi 热点…"
         )
 
         var resolvedEndpoint: WifiEndpoint?
@@ -352,23 +403,27 @@ final class SoftApExporter {
         while !cancelled && resolvedEndpoint == nil && !rejected && ContinuousClock.Instant.now < deadline {
             try await Task.sleep(for: .milliseconds(80))
         }
-        if cancelled { throw SoftApError.cancelled }
+        if cancelled {
+            progress = SoftApExportProgress(phase: .idle)
+            throw SoftApError.cancelled
+        }
         if rejected {
-            progress.phase = .error
-            progress.errorMessage = SoftApError.rejectedByDevice.localizedDescription
+            progress = SoftApExportProgress(phase: .idle)
             throw SoftApError.rejectedByDevice
         }
         guard let ep = resolvedEndpoint else {
-            progress.phase = .error
-            progress.errorMessage = SoftApError.configTimedOut.localizedDescription
+            progress = SoftApExportProgress(phase: .idle)
             throw SoftApError.configTimedOut
         }
 
         progress = SoftApExportProgress(
             phase: .awaitingJoin,
-            message: "录音豆热点启动中（约 10 秒）…",
+            message: "录音豆正在切换至 Wi-Fi 热点「\(ep.ssid)」（约 10 秒）…",
             endpoint: ep
         )
+
+        // Match Anker Soundcore SDK `handleConfigSuccess()`: release BLE radio so SoftAP boots cleanly.
+        await onConfigured?()
 
         // Wait 10s for embedded SoftAP radio & WSS listener to finish booting
         let bootEnd = ContinuousClock.Instant.now + startupDelay
@@ -379,15 +434,48 @@ final class SoftApExporter {
 
         _ = await tryAutoJoinHotspot(ep)
         progress.message = isOnSoftApSubnet(ep)
-            ? "已加入录音豆热点「\(ep.ssid)」，准备高速传输…"
-            : "请在系统 Wi-Fi 中加入热点「\(ep.ssid)」（密码已可一键复制）"
+            ? "已加入录音豆热点「\(ep.ssid)」，正在建立高速传输…"
+            : "请在系统 Wi-Fi 中连接热点「\(ep.ssid)」（密码已自动复制，连上后将自动开始传输）"
         return ep
     }
 
-    func transferFiles(endpoint: WifiEndpoint, files: [OfflineFileEntry]) async throws -> [PulledAudioResult] {
+    func transferFiles(
+        endpoint: WifiEndpoint,
+        files: [OfflineFileEntry],
+        onFileCompleted: (@MainActor (PulledAudioResult) -> Void)? = nil
+    ) async throws -> [PulledAudioResult] {
         guard !files.isEmpty else { return [] }
-        if cancelled { throw SoftApError.cancelled }
+        cancelled = false
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+
+        // Wait up to 10s for DHCP subnet assignment if the user just clicked join in macOS/iOS Wi-Fi settings.
+        if !isOnSoftApSubnet(endpoint) {
+            progress = SoftApExportProgress(
+                phase: .connectingWebSocket,
+                message: "正在等待系统完成热点「\(endpoint.ssid)」IP 分配…",
+                endpoint: endpoint,
+                totalFiles: files.count
+            )
+            let subnetDeadline = ContinuousClock.Instant.now + .seconds(10)
+            while !cancelled && !isOnSoftApSubnet(endpoint) && ContinuousClock.Instant.now < subnetDeadline {
+                try await Task.sleep(for: .milliseconds(300))
+            }
+            if cancelled { throw SoftApError.cancelled }
+            if !isOnSoftApSubnet(endpoint) {
+                let notJoined = SoftApError.notJoinedHotspot(ssid: endpoint.ssid, deviceIP: endpoint.ip)
+                // Preserve `.awaitingJoin` so the user can join the Wi-Fi hotspot and retry without re-opening SoftAP!
+                progress = SoftApExportProgress(
+                    phase: .awaitingJoin,
+                    message: "请先在系统 Wi-Fi 菜单连接「\(endpoint.ssid)」，随后会自动开始或点击按钮继续",
+                    endpoint: endpoint,
+                    totalFiles: files.count,
+                    errorMessage: notJoined.localizedDescription
+                )
+                throw notJoined
+            }
+        }
+
+        let pinnedInterface = await resolveSoftApNWInterface(deviceIP: endpoint.ip)
 
         progress = SoftApExportProgress(
             phase: .connectingWebSocket,
@@ -407,20 +495,29 @@ final class SoftApExporter {
         var currentHighlights: [Int] = []
         var headArrived = false
         var headErrorCode: UInt8 = 0
+        var rejectedByFirmware = false
         var missingDecryptKey = false
         var mismatchedId: UInt32?
         var fileDone = false
+        var wsClosedUnexpectedly = false
+        var lastActivity = ContinuousClock.Instant.now
 
         func ingestProtocolBytes(_ bytes: Data) {
             protocolBuffer.append(bytes)
             let packets = ProtocolFrame.processBuffer(&protocolBuffer)
             for pkt in packets {
                 guard pkt.cmdType == RxCmd.transportType || pkt.cmdType == RxCmd.transportTypeAlt else { continue }
-                guard mismatchedId == nil && !missingDecryptKey else { continue }
+                guard mismatchedId == nil && !missingDecryptKey && !rejectedByFirmware else { continue }
+                if pkt.isRejected {
+                    lastActivity = .now
+                    rejectedByFirmware = true
+                    headArrived = true
+                    return
+                }
 
                 if pkt.cmdId == RxCmd.fileHeadId {
-                    // Require at least 8 payload bytes (9 header + 8 payload + 1 checksum = 18 raw bytes)
-                    guard pkt.raw.count >= 18 else { continue }
+                    lastActivity = .now
+                    guard pkt.raw.count >= 17 else { continue }
                     let headFileId = pkt.raw.readU32LE(at: 9)
                     let headSize = pkt.raw.readU32LE(at: 13)
                     // Byte 95 is errorCode ONLY when frame >= 97 bytes (otherwise byte 95 on a 96B frame is the checksum!)
@@ -448,6 +545,7 @@ final class SoftApExporter {
                     }
                     headArrived = true
                 } else if pkt.cmdId == RxCmd.fileSliceId || pkt.cmdId == RxCmd.fileSliceMarkId {
+                    lastActivity = .now
                     let firstFrame = currentReceivedBytes / OfflineFileEntry.payloadBytesPerFrame
                     let slices = TransportSliceParser.parseSlices(
                         rawPacket: pkt.raw,
@@ -469,6 +567,7 @@ final class SoftApExporter {
                     progress.bytesReceived = currentReceivedBytes
                 } else if pkt.cmdId == RxCmd.fileDoneId {
                     if headArrived || currentReceivedBytes > 0 {
+                        lastActivity = .now
                         fileDone = true
                     }
                 }
@@ -476,22 +575,33 @@ final class SoftApExporter {
         }
 
         do {
-            let (conn, initialTrailing) = try await connectAuthenticatedWebSocket(endpoint: endpoint)
+            let (conn, initialTrailing) = try await connectAuthenticatedWebSocket(
+                endpoint: endpoint,
+                requiredInterface: pinnedInterface
+            )
             wsConnection = conn
-            startUdpKeepalive(ip: endpoint.ip)
-            startWebSocketReadLoop(on: conn, initialBuffer: initialTrailing, onFrame: { [weak self] frame in
-                guard self != nil else { return }
-                if frame.opcode == 0x02 {
-                    ingestProtocolBytes(frame.payload)
-                } else if frame.opcode == 0x01 {
-                    let txt = String(decoding: frame.payload, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let upper = txt.uppercased()
-                    if upper == "ACK" || upper == "OK" || upper == "PONG" { return }
-                    if txt.count >= 20, let raw = Data(hexParsing: txt) {
-                        ingestProtocolBytes(raw)
+            startUdpKeepalive(ip: endpoint.ip, requiredInterface: pinnedInterface)
+            startWebSocketPingKeepalive(on: conn)
+            startWebSocketReadLoop(
+                on: conn,
+                initialBuffer: initialTrailing,
+                onFrame: { [weak self] frame in
+                    guard self != nil else { return }
+                    if frame.opcode == 0x02 {
+                        ingestProtocolBytes(frame.payload)
+                    } else if frame.opcode == 0x01 {
+                        let txt = String(decoding: frame.payload, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let upper = txt.uppercased()
+                        if upper == "ACK" || upper == "OK" || upper == "PONG" { return }
+                        if txt.count >= 20, let raw = Data(hexParsing: txt) {
+                            ingestProtocolBytes(raw)
+                        }
                     }
+                },
+                onClosed: {
+                    wsClosedUnexpectedly = true
                 }
-            })
+            )
 
             for (idx, file) in files.enumerated() {
                 if cancelled { break }
@@ -508,9 +618,11 @@ final class SoftApExporter {
                 currentHighlights = []
                 headArrived = false
                 headErrorCode = 0
+                rejectedByFirmware = false
                 missingDecryptKey = false
                 mismatchedId = nil
                 fileDone = false
+                lastActivity = .now
 
                 progress.phase = .transferring
                 progress.currentFileId = file.fileId
@@ -522,8 +634,8 @@ final class SoftApExporter {
                 let reqHex = DeviceCommands.wsFileRequestHex(fileId: file.fileId, alreadyTransferred: 0)
                 try await sendWebSocketFrame(SoftApWebSocketCodec.encodeClientText(reqHex), over: conn)
 
-                let headLimit = ContinuousClock.Instant.now + .seconds(18)
-                while !cancelled && !headArrived && currentReceivedBytes == 0 && ContinuousClock.Instant.now < headLimit {
+                let headLimit = ContinuousClock.Instant.now + .seconds(20)
+                while !cancelled && !wsClosedUnexpectedly && !headArrived && currentReceivedBytes == 0 && ContinuousClock.Instant.now < headLimit {
                     try await Task.sleep(for: .milliseconds(60))
                 }
                 if cancelled {
@@ -531,6 +643,12 @@ final class SoftApExporter {
                     try? FileManager.default.removeItem(at: opusURL)
                     crypto.clearFile(currentFileIdStr)
                     break
+                }
+                if rejectedByFirmware {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: opusURL)
+                    crypto.clearFile(currentFileIdStr)
+                    throw SoftApError.rejectedByDevice
                 }
                 if missingDecryptKey {
                     try? handle.close()
@@ -550,15 +668,23 @@ final class SoftApExporter {
                     crypto.clearFile(currentFileIdStr)
                     throw SoftApError.fileMissingOnDevice(file.fileId)
                 }
+                if !headArrived && currentReceivedBytes == 0 {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: opusURL)
+                    crypto.clearFile(currentFileIdStr)
+                    throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
+                }
 
                 let timeoutSec = max(30, min(600, 30 + currentExpectedBytes / 8_000))
                 let fileDeadline = ContinuousClock.Instant.now + .seconds(timeoutSec)
-                while !cancelled && ContinuousClock.Instant.now < fileDeadline {
-                    if missingDecryptKey || mismatchedId != nil || fileDone { break }
+                while !cancelled && !wsClosedUnexpectedly
+                    && lastActivity.duration(to: .now) < .seconds(15)
+                    && ContinuousClock.Instant.now < fileDeadline {
+                    if rejectedByFirmware || missingDecryptKey || mismatchedId != nil || fileDone { break }
                     if currentExpectedBytes > 0 && currentReceivedBytes >= currentExpectedBytes {
-                        // Drain trailing 1A/0A for up to 160ms so it cannot bleed into the next file in batch!
-                        let drainEnd = ContinuousClock.Instant.now + .milliseconds(160)
-                        while !fileDone && !cancelled && ContinuousClock.Instant.now < drainEnd {
+                        // Drain trailing 1A/0A for up to 180ms so it cannot bleed into the next file in batch!
+                        let drainEnd = ContinuousClock.Instant.now + .milliseconds(180)
+                        while !fileDone && !cancelled && !wsClosedUnexpectedly && ContinuousClock.Instant.now < drainEnd {
                             try? await Task.sleep(for: .milliseconds(30))
                         }
                         break
@@ -571,11 +697,18 @@ final class SoftApExporter {
                 currentSink = nil
                 crypto.clearFile(currentFileIdStr)
 
+                if cancelled {
+                    try? FileManager.default.removeItem(at: opusURL)
+                    break
+                }
+                if rejectedByFirmware {
+                    try? FileManager.default.removeItem(at: opusURL)
+                    throw SoftApError.rejectedByDevice
+                }
                 if missingDecryptKey {
                     try? FileManager.default.removeItem(at: opusURL)
                     throw SoftApError.decryptionKeyUnavailable
                 }
-
                 if let bad = mismatchedId {
                     try? FileManager.default.removeItem(at: opusURL)
                     throw SoftApError.mismatchedHead(expected: file.fileId, actual: bad)
@@ -584,79 +717,136 @@ final class SoftApExporter {
                     try? FileManager.default.removeItem(at: opusURL)
                     throw SoftApError.emptyReceive(ssid: endpoint.ssid, fileId: file.fileId)
                 }
+                if !fileDone && currentExpectedBytes > 0 && Double(currentReceivedBytes) < Double(currentExpectedBytes) * 0.95 {
+                    try? FileManager.default.removeItem(at: opusURL)
+                    throw SoftApError.incompleteTransfer(received: currentReceivedBytes, expected: currentExpectedBytes)
+                }
 
                 let oggURL = try OpusCodec.ensureOggURL(for: opusURL)
                 let playableURL = try OpusCodec.ensurePlayableURL(for: oggURL)
-                results.append(
-                    PulledAudioResult(
-                        fileId: file.fileId,
-                        opusURL: opusURL,
-                        oggURL: oggURL,
-                        playableURL: playableURL,
-                        bytesReceived: currentReceivedBytes,
-                        highlightsMs: currentHighlights.sorted()
-                    )
+                let pulled = PulledAudioResult(
+                    fileId: file.fileId,
+                    opusURL: opusURL,
+                    oggURL: oggURL,
+                    playableURL: playableURL,
+                    bytesReceived: currentReceivedBytes,
+                    highlightsMs: currentHighlights.sorted()
                 )
+                results.append(pulled)
+                onFileCompleted?(pulled)
                 progress.completedCount = results.count
                 progress.currentFileIndex = idx + 1
             }
 
             if !cancelled {
-                try? await sendWebSocketFrame(SoftApWebSocketCodec.encodeClientText("FINISH"), over: conn)
-                try? await Task.sleep(for: .milliseconds(180))
-                let completeHex = DeviceCommands.wsTransferCompleteHex()
-                try? await sendWebSocketFrame(SoftApWebSocketCodec.encodeClientText(completeHex), over: conn)
+                await sendCloseFramesOverWebSocketIfReady(conn)
                 progress.phase = .done
-                progress.message = "已高速导出 \(results.count) 条录音"
+                progress.message = "已高速导出 \(results.count) 条录音，正在恢复蓝牙连接…"
+                await teardownLink(closeDeviceWifi: false)
+            } else {
+                await teardownLink(closeDeviceWifi: true)
             }
-            await teardownLink(closeDeviceWifi: true)
             return results
         } catch {
             try? currentSink?.close()
             currentSink = nil
             if !currentFileIdStr.isEmpty { crypto.clearFile(currentFileIdStr) }
-            await teardownLink(closeDeviceWifi: true)
+            // Keep device SoftAP open on transient errors so the user can hit "重试传输" immediately if still joined!
+            await teardownLink(closeDeviceWifi: false)
             if cancelled {
                 progress.phase = .idle
                 progress.message = "已取消 Wi-Fi 导出"
                 return results
             }
             progress.phase = .error
+            progress.endpoint = endpoint
             progress.errorMessage = error.localizedDescription
-            progress.message = "Wi-Fi 导出失败"
+            progress.message = error.localizedDescription
             throw error
         }
     }
 
     func cancel() {
         cancelled = true
-        progress.phase = .idle
-        progress.message = "已取消 Wi-Fi 导出"
+        progress = SoftApExportProgress(phase: .idle, message: "已取消 Wi-Fi 导出")
         Task { @MainActor [weak self] in
             await self?.teardownLink(closeDeviceWifi: true)
         }
     }
 
-    // MARK: - Custom OkHttp TLS WebSocket & UDP Keepalive
+    // MARK: - Interface-Pinned OkHttp TLS WebSocket & Keepalives
 
-    private func connectAuthenticatedWebSocket(endpoint: WifiEndpoint) async throws -> (NWConnection, Data) {
+    private func resolveSoftApNWInterface(deviceIP: String) async -> NWInterface? {
+        guard let bsdName = SoftApWebSocketCodec.matchingInterfaceName(deviceIP: deviceIP),
+              !bsdName.isEmpty else {
+            return nil
+        }
+        if let globalPath = await snapshotPath(monitor: NWPathMonitor()),
+           let exact = globalPath.availableInterfaces.first(where: { $0.name == bsdName }) {
+            return exact
+        }
+        let wifiPath = await snapshotPath(monitor: NWPathMonitor(requiredInterfaceType: .wifi))
+        return wifiPath?.availableInterfaces.first(where: { $0.name == bsdName })
+            ?? wifiPath?.availableInterfaces.first(where: { $0.type == .wifi })
+    }
+
+    private func snapshotPath(monitor: NWPathMonitor) async -> NWPath? {
+        final class PathGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+        let gate = PathGate()
+        return await withCheckedContinuation { cont in
+            let timer = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                if gate.claim() {
+                    monitor.cancel()
+                    cont.resume(returning: nil)
+                }
+            }
+            monitor.pathUpdateHandler = { p in
+                if gate.claim() {
+                    timer.cancel()
+                    monitor.cancel()
+                    cont.resume(returning: p)
+                }
+            }
+            monitor.start(queue: .main)
+        }
+    }
+
+    private func connectAuthenticatedWebSocket(
+        endpoint: WifiEndpoint,
+        requiredInterface: NWInterface?
+    ) async throws -> (NWConnection, Data) {
         var lastError: Error = SoftApError.upgradeFailed("连接超时")
+        // Match Anker Soundcore SDK: retry WSS 3 times with ~1.5s spacing so single-listener embedded TLS recovers cleanly.
         for attempt in 1...3 {
             if cancelled { throw SoftApError.cancelled }
             progress.message = "正在连接录音豆高速通道 \(endpoint.displayEndpoint)（\(attempt)/3）…"
             do {
-                return try await connectWebSocketOnce(endpoint: endpoint)
+                return try await connectWebSocketOnce(endpoint: endpoint, requiredInterface: requiredInterface)
             } catch {
                 lastError = error
                 if attempt < 3 && !cancelled {
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.sleep(for: .milliseconds(1500))
                 }
             }
         }
         throw lastError
     }
 
-    private func connectWebSocketOnce(endpoint: WifiEndpoint) async throws -> (NWConnection, Data) {
+    private func connectWebSocketOnce(
+        endpoint: WifiEndpoint,
+        requiredInterface: NWInterface?
+    ) async throws -> (NWConnection, Data) {
         let tlsOptions = NWProtocolTLS.Options()
         // D3200 SoftAP serves a self-signed certificate on its local /24 hotspot IP returned over authenticated BLE 1A/05.
         sec_protocol_options_set_verify_block(
@@ -665,8 +855,17 @@ final class SoftApExporter {
             DispatchQueue.main
         )
         let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.connectionTimeout = 8
+        tcpOptions.connectionTimeout = 10
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 4
+        tcpOptions.keepaliveInterval = 2
+        tcpOptions.keepaliveCount = 3
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        params.preferNoProxies = true
+        params.includePeerToPeer = true
+        if let requiredInterface {
+            params.requiredInterface = requiredInterface
+        }
 
         guard let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
             throw SoftApError.upgradeFailed("无效端口 \(endpoint.port)")
@@ -688,10 +887,10 @@ final class SoftApExporter {
         let gate = ResumeOnce()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let timeoutTask = Task {
-                try? await Task.sleep(for: .seconds(8))
+                try? await Task.sleep(for: .seconds(10))
                 if gate.tryClaim() {
                     conn.cancel()
-                    cont.resume(throwing: SoftApError.upgradeFailed("TLS 握手超时"))
+                    cont.resume(throwing: SoftApError.upgradeFailed("TLS 握手超时（请确认未开启全局 TUN 代理拦截局域网）"))
                 }
             }
             conn.stateUpdateHandler = { state in
@@ -719,7 +918,7 @@ final class SoftApExporter {
         }
 
         let upgradeTimeout = Task {
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: .seconds(8))
             conn.cancel()
         }
         defer { upgradeTimeout.cancel() }
@@ -786,9 +985,11 @@ final class SoftApExporter {
     private func startWebSocketReadLoop(
         on conn: NWConnection,
         initialBuffer: Data,
-        onFrame: @escaping @MainActor (SoftApWebSocketCodec.Frame) -> Void
+        onFrame: @escaping @MainActor (SoftApWebSocketCodec.Frame) -> Void,
+        onClosed: @escaping @MainActor () -> Void
     ) {
-        Task { @MainActor [weak self] in
+        wsReadTask?.cancel()
+        wsReadTask = Task { @MainActor [weak self] in
             var frameBuffer = initialBuffer
             var fragOpcode: UInt8 = 0
             var fragPayload = Data()
@@ -821,28 +1022,52 @@ final class SoftApExporter {
 
             if !frameBuffer.isEmpty {
                 let keepGoing = await drainFrames()
-                if !keepGoing { return }
+                if !keepGoing {
+                    onClosed()
+                    return
+                }
             }
 
-            while let self, !self.cancelled {
+            while let self, !self.cancelled && !Task.isCancelled {
                 do {
                     let chunk = try await self.receiveChunk(from: conn)
                     if chunk.isEmpty { break }
                     frameBuffer.append(chunk)
                     let keepGoing = await drainFrames()
-                    if !keepGoing { return }
+                    if !keepGoing { break }
                 } catch {
                     break
                 }
             }
+            if !Task.isCancelled {
+                onClosed()
+            }
         }
     }
 
-    private func startUdpKeepalive(ip: String) {
+    private func startWebSocketPingKeepalive(on conn: NWConnection) {
+        wsPingTask?.cancel()
+        wsPingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self, !self.cancelled else { break }
+                let ping = SoftApWebSocketCodec.encodeClientText("ping")
+                try? await self.sendWebSocketFrame(ping, over: conn)
+            }
+        }
+    }
+
+    private func startUdpKeepalive(ip: String, requiredInterface: NWInterface?) {
         udpTask?.cancel()
         udpConnection?.cancel()
         guard let port = NWEndpoint.Port(rawValue: 32003) else { return }
-        let udp = NWConnection(host: NWEndpoint.Host(ip), port: port, using: .udp)
+        let params = NWParameters.udp
+        params.preferNoProxies = true
+        params.includePeerToPeer = true
+        if let requiredInterface {
+            params.requiredInterface = requiredInterface
+        }
+        let udp = NWConnection(host: NWEndpoint.Host(ip), port: port, using: params)
         udp.start(queue: .main)
         udpConnection = udp
         let keepalivePayload = Data("soundcore-keep-alive-unicast".utf8)
@@ -855,13 +1080,33 @@ final class SoftApExporter {
         }
     }
 
+    private func sendCloseFramesOverWebSocketIfReady(_ conn: NWConnection) async {
+        guard conn.state == .ready else { return }
+        conn.send(content: SoftApWebSocketCodec.encodeClientText("FINISH"), completion: .idempotent)
+        try? await Task.sleep(for: .milliseconds(160))
+        let completeHex = DeviceCommands.wsTransferCompleteHex()
+        conn.send(content: SoftApWebSocketCodec.encodeClientText(completeHex), completion: .idempotent)
+        // Allow TLS record + Wi-Fi MAC TX queue to flush before closing the socket (`1A/0A 01` exits SoftAP -> BLE).
+        try? await Task.sleep(for: .milliseconds(180))
+    }
+
     private func teardownLink(closeDeviceWifi: Bool) async {
+        wsPingTask?.cancel()
+        wsPingTask = nil
+        wsReadTask?.cancel()
+        wsReadTask = nil
         udpTask?.cancel()
         udpTask = nil
         udpConnection?.cancel()
         udpConnection = nil
-        wsConnection?.cancel()
-        wsConnection = nil
+
+        if let conn = wsConnection {
+            wsConnection = nil
+            if closeDeviceWifi && !transport.isConnected {
+                await sendCloseFramesOverWebSocketIfReady(conn)
+            }
+            conn.cancel()
+        }
 
         if closeDeviceWifi, transport.isConnected {
             try? await transport.writeFrame(DeviceCommands.closeWifiMode())

@@ -53,6 +53,7 @@ final class BleTransport {
     private(set) var adsSeenCount = 0
     private(set) var diagnosticLogs: [String] = []
     private(set) var hasOtaCharacteristic = false
+    var onDeviceDiscovered: (@MainActor (ScannedBeanDevice) -> Void)?
 
     private var central: CBCentralManager?
     private var proxy: CBDelegateProxy?
@@ -63,6 +64,7 @@ final class BleTransport {
     private var notifyCharacteristic: CBCharacteristic?
     private var otaCharacteristic: CBCharacteristic?
     private var pendingServiceDiscoveryCount = 0
+    private var retriedEmptyServiceDiscovery = false
     private var rxBuffer = Data()
 
     private var stateWaiters: [UUID: CheckedContinuation<CBManagerState, Never>] = [:]
@@ -189,6 +191,7 @@ final class BleTransport {
 
         // Adopt system-connected D3200 peripherals that stopped advertising!
         let d3200UUID = CBUUID(string: AnkerUUIDs.d3200ServiceString)
+        var adoptedList: [ScannedBeanDevice] = []
         for sysPeripheral in manager.retrieveConnectedPeripherals(withServices: [d3200UUID]) {
             peripheralsById[sysPeripheral.identifier] = sysPeripheral
             let adopted = ScannedBeanDevice(
@@ -201,9 +204,13 @@ final class BleTransport {
                 isD3200: true
             )
             foundByKey[adopted.id] = adopted
+            adoptedList.append(adopted)
             log("发现系统已连接录音豆: \(adopted.displayName) (\(adopted.peripheralId))")
         }
         rebuildSortedScanList()
+        for adopted in adoptedList {
+            onDeviceDiscovered?(adopted)
+        }
 
         // IMPORTANT: Always open-scan (`withServices: nil`) — macOS drops D3200 scan-response UUIDs otherwise.
         isScanning = true
@@ -273,7 +280,7 @@ final class BleTransport {
             if isConnected, connectedDeviceId?.caseInsensitiveCompare(peripheralId) == .orderedSame {
                 return
             }
-            guard !isConnecting else { return }
+            guard !isConnecting else { throw BleTransportError.connectTimedOut }
         }
         try await ensureBluetoothReady()
         let manager = ensureManager()
@@ -310,7 +317,7 @@ final class BleTransport {
         var lastError: Error = BleTransportError.connectTimedOut
         defer { isConnecting = false }
 
-        for attempt in 1...3 {
+        for attempt in 1...4 {
             do {
                 try await connectOnce(manager: manager, peripheral: peripheral, attempt: attempt)
                 isConnected = true
@@ -324,13 +331,13 @@ final class BleTransport {
                 throw CancellationError()
             } catch {
                 lastError = error
-                log("连接尝试 \(attempt)/3 失败: \(error.localizedDescription)")
+                log("连接尝试 \(attempt)/4 失败: \(error.localizedDescription)")
                 cleanupSession(cancelLink: true, emitDisconnect: false)
                 if case BleTransportError.characteristicsMissing = error {
                     throw error
                 }
-                if attempt < 3 {
-                    try? await Task.sleep(for: .milliseconds(500 * attempt))
+                if attempt < 4 {
+                    try? await Task.sleep(for: .milliseconds(600 * attempt))
                 }
             }
         }
@@ -343,6 +350,7 @@ final class BleTransport {
         notifyCharacteristic = nil
         otaCharacteristic = nil
         hasOtaCharacteristic = false
+        retriedEmptyServiceDiscovery = false
         activePeripheral = peripheral
         peripheral.delegate = proxy
 
@@ -430,10 +438,10 @@ final class BleTransport {
     }
 
     private func writeChunked(_ data: Data, to characteristic: CBCharacteristic, on peripheral: CBPeripheral) async throws {
-        // Space consecutive commands by at least 22ms so D3200 BLE FIFO never drops back-to-back writes.
+        // Space consecutive commands by at least 35ms so D3200 BLE FIFO never drops back-to-back writes.
         let elapsed = lastWriteTime.duration(to: .now)
-        if elapsed < .milliseconds(22) {
-            try? await Task.sleep(for: .milliseconds(22) - elapsed)
+        if elapsed < .milliseconds(35) {
+            try? await Task.sleep(for: .milliseconds(35) - elapsed)
         }
         lastWriteTime = .now
 
@@ -490,6 +498,7 @@ final class BleTransport {
         ) {
             foundByKey[parsed.id] = parsed
             rebuildSortedScanList()
+            onDeviceDiscovered?(parsed)
         }
     }
 
@@ -536,6 +545,16 @@ final class BleTransport {
             return
         }
         guard let services = peripheral.services, !services.isEmpty else {
+            if !retriedEmptyServiceDiscovery {
+                retriedEmptyServiceDiscovery = true
+                log("首次 GATT 服务列表为空，500ms 后重试发现服务…")
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard let self, self.activePeripheral?.identifier == peripheral.identifier else { return }
+                    peripheral.discoverServices(nil)
+                }
+                return
+            }
             connectWaiter?.resume(throwing: BleTransportError.characteristicsMissing)
             connectWaiter = nil
             return

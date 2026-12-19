@@ -30,6 +30,9 @@ struct DevicePanelView: View {
                 #endif
 
                 hardwareHeroCard
+                if workspace.softAp.progress.phase != .idle && workspace.softAp.progress.phase != .done {
+                    SoftApProgressCard(workspace: workspace)
+                }
                 quickControlsCard
                 bindingAndAuthCard
                 offlineFilesCard
@@ -98,7 +101,7 @@ struct DevicePanelView: View {
 
                     HStack(spacing: 7) {
                         StatusBadge(
-                            text: workspace.glyphState.badgeText,
+                            text: workspace.isSoftApSessionActive ? "Wi-Fi 快传中" : (workspace.isAutoReconnecting ? "自动重连中" : workspace.glyphState.badgeText),
                             tone: workspace.glyphState.statusColor,
                             dot: true
                         )
@@ -119,12 +122,14 @@ struct DevicePanelView: View {
                 Spacer(minLength: 8)
 
                 BeanButton(
-                    title: workspace.ble.isConnected ? "断开" : "连接",
-                    variant: workspace.ble.isConnected ? .secondary : .primary,
+                    title: workspace.ble.isConnected ? "断开" : (workspace.isSoftApSessionActive ? "取消快传" : "连接"),
+                    variant: workspace.ble.isConnected ? .secondary : (workspace.isSoftApSessionActive ? .danger : .primary),
                     size: .compact
                 ) {
                     if workspace.ble.isConnected {
-                        workspace.ble.disconnect()
+                        workspace.disconnectFromUser()
+                    } else if workspace.isSoftApSessionActive {
+                        workspace.cancelBatchSoftAp()
                     } else {
                         workspace.isShowingScanner = true
                     }
@@ -423,24 +428,27 @@ struct DevicePanelView: View {
                                 ) {
                                     Task { @MainActor in await workspace.pullSingleDeviceFile(entry) }
                                 }
+                                .disabled(!workspace.ble.isConnected)
 
-                                CircleIconButton(
-                                    symbol: "trash",
-                                    label: "从机身删除该文件",
-                                    diameter: 30,
-                                    iconSize: 12.5,
-                                    tint: Palette.danger
-                                ) {
-                                    pendingDeleteFileId = entry.fileId
-                                }
-                                .confirmAction(
-                                    "从录音豆机身删除文件 \(entry.fileId)？",
-                                    isPresented: $pendingDeleteFileId.presenting(entry.fileId),
-                                    message: alreadyPulled ? "该录音已保存在本地与云端，机身删除后不可恢复。" : "该录音尚未导出到本地，机身删除后无法恢复。",
-                                    confirm: "从机身删除",
-                                    destructive: true
-                                ) {
-                                    Task { @MainActor in await workspace.deleteDeviceFile(entry.fileId) }
+                                if workspace.ble.isConnected {
+                                    CircleIconButton(
+                                        symbol: "trash",
+                                        label: "从机身删除该文件",
+                                        diameter: 30,
+                                        iconSize: 12.5,
+                                        tint: Palette.danger
+                                    ) {
+                                        pendingDeleteFileId = entry.fileId
+                                    }
+                                    .confirmAction(
+                                        "从录音豆机身删除文件 \(entry.fileId)？",
+                                        isPresented: $pendingDeleteFileId.presenting(entry.fileId),
+                                        message: alreadyPulled ? "该录音已保存在本地与云端，机身删除后不可恢复。" : "该录音尚未导出到本地，机身删除后无法恢复。",
+                                        confirm: "从机身删除",
+                                        destructive: true
+                                    ) {
+                                        Task { @MainActor in await workspace.deleteDeviceFile(entry.fileId) }
+                                    }
                                 }
                             }
                         }
