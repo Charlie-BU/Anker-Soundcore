@@ -12,6 +12,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
 
     private(set) var activeRecordingId: String?
     private(set) var isPlaying = false
+    private(set) var isBuffering = false
     private(set) var currentTimeMs = 0
     private(set) var durationMs = 0
     private(set) var rate: Float = 1.0
@@ -22,6 +23,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
     private var remoteEndObserver: NSObjectProtocol?
     private var remoteFailObserver: NSObjectProtocol?
     private var remoteStatusObserver: NSKeyValueObservation?
+    private var remoteTimeControlObserver: NSKeyValueObservation?
     private var remotePlayStartedAt: Date = .distantPast
     private var tickTask: Task<Void, Never>?
     private var activeTitle: String = "安克录音豆"
@@ -38,9 +40,11 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         localURL: URL?,
         remoteURL: URL?,
         fallbackDurationMs: Int = 0,
+        initialSeekMs: Int = 0,
         autoPlay: Bool = true
     ) throws {
         if activeRecordingId == recordingId, localPlayer != nil || remotePlayer != nil {
+            if initialSeekMs > 0 { seek(toMs: initialSeekMs) }
             if autoPlay { togglePlayPause() }
             return
         }
@@ -55,19 +59,19 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
                 let playableURL = try OpusCodec.ensurePlayableURL(for: localURL)
                 // `.mp4` video containers with audio tracks play via AVPlayer; pure audio containers use low-overhead AVAudioPlayer.
                 if playableURL.pathExtension.lowercased() == "mp4", let player = try? AVAudioPlayer(contentsOf: playableURL) {
-                    startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                    startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, initialSeekMs: initialSeekMs, autoPlay: autoPlay)
                     return
                 } else if playableURL.pathExtension.lowercased() == "mp4" {
-                    startAVPlayer(url: playableURL, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                    startAVPlayer(url: playableURL, fallbackDurationMs: fallbackDurationMs, initialSeekMs: initialSeekMs, autoPlay: autoPlay)
                     return
                 }
                 let player = try AVAudioPlayer(contentsOf: playableURL)
-                startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                startLocalAVAudioPlayer(player, fallbackDurationMs: fallbackDurationMs, initialSeekMs: initialSeekMs, autoPlay: autoPlay)
                 return
             }
 
             if let remoteURL {
-                startAVPlayer(url: remoteURL, fallbackDurationMs: fallbackDurationMs, autoPlay: autoPlay)
+                startAVPlayer(url: remoteURL, fallbackDurationMs: fallbackDurationMs, initialSeekMs: initialSeekMs, autoPlay: autoPlay)
                 return
             }
 
@@ -78,7 +82,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    private func startLocalAVAudioPlayer(_ player: AVAudioPlayer, fallbackDurationMs: Int, autoPlay: Bool) {
+    private func startLocalAVAudioPlayer(_ player: AVAudioPlayer, fallbackDurationMs: Int, initialSeekMs: Int, autoPlay: Bool) {
         player.delegate = self
         player.enableRate = true
         player.rate = rate
@@ -86,7 +90,12 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         localPlayer = player
         let detectedMs = Int(player.duration * 1000)
         durationMs = detectedMs > 0 ? detectedMs : fallbackDurationMs
-        currentTimeMs = 0
+        let clampedMs = max(0, durationMs > 0 ? min(initialSeekMs, durationMs) : initialSeekMs)
+        currentTimeMs = clampedMs
+        if clampedMs > 0 {
+            player.currentTime = Double(clampedMs) / 1000.0
+        }
+        isBuffering = false
         if autoPlay {
             isPlaying = player.play()
             if isPlaying { startTicker() }
@@ -94,12 +103,21 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
-    private func startAVPlayer(url: URL, fallbackDurationMs: Int, autoPlay: Bool) {
+    private func startAVPlayer(url: URL, fallbackDurationMs: Int, initialSeekMs: Int, autoPlay: Bool) {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         remotePlayer = player
         durationMs = fallbackDurationMs
-        currentTimeMs = 0
+        let clampedMs = max(0, durationMs > 0 ? min(initialSeekMs, durationMs) : initialSeekMs)
+        currentTimeMs = clampedMs
+        if clampedMs > 0 {
+            item.seek(
+                to: CMTime(seconds: Double(clampedMs) / 1000.0, preferredTimescale: 1000),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero,
+                completionHandler: nil
+            )
+        }
         remoteStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             guard observedItem.status == .failed else { return }
             let message = observedItem.error?.localizedDescription ?? "音频流加载失败"
@@ -107,6 +125,22 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
                 guard let self else { return }
                 self.stop()
                 self.onPlaybackFailed?(message)
+            }
+        }
+        remoteTimeControlObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
+            let status = observedPlayer.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self, self.remotePlayer === observedPlayer else { return }
+                switch status {
+                case .playing:
+                    self.isBuffering = false
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.isPlaying { self.isBuffering = true }
+                case .paused:
+                    self.isBuffering = false
+                @unknown default:
+                    self.isBuffering = false
+                }
             }
         }
         remoteEndObserver = NotificationCenter.default.addObserver(
@@ -133,6 +167,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         }
         if autoPlay {
             remotePlayStartedAt = .now
+            isBuffering = true
             player.playImmediately(atRate: rate)
             isPlaying = true
             startTicker()
@@ -158,6 +193,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         localPlayer?.pause()
         remotePlayer?.pause()
         isPlaying = false
+        isBuffering = false
         stopTicker()
         updateNowPlaying()
     }
@@ -227,6 +263,8 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         localPlayer = nil
         remoteStatusObserver?.invalidate()
         remoteStatusObserver = nil
+        remoteTimeControlObserver?.invalidate()
+        remoteTimeControlObserver = nil
         remotePlayer?.pause()
         if let obs = remoteEndObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -238,6 +276,7 @@ final class PlaybackController: NSObject, AVAudioPlayerDelegate {
         }
         remotePlayer = nil
         isPlaying = false
+        isBuffering = false
         currentTimeMs = 0
         durationMs = 0
         activeRecordingId = nil

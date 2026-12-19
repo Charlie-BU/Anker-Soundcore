@@ -558,7 +558,10 @@ struct LibraryView: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button("播放 / 暂停", systemImage: "play.fill") {
-                Task { @MainActor in await workspace.togglePlayback(for: item) }
+                if workspace.selectedRecordingId?.caseInsensitiveCompare(item.id) != .orderedSame {
+                    workspace.selectedRecordingId = item.id
+                }
+                workspace.requestTogglePlayback(for: item)
             }
             if item.source == .d3200 {
                 Button(

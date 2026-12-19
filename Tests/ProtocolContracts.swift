@@ -883,5 +883,103 @@ final class ProtocolContractTests: XCTestCase {
         ws.store.rekeyRecording(from: "rec-old", to: "rec-canonical")
         XCTAssertEqual(ws.selectedRecordingId, "rec-canonical")
     }
+
+    @MainActor
+    func testPlaybackGenerationAndCrossRecordingGhostPrevention() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("soundbean-ghost-pb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ws = BeanWorkspace(baseDirectory: tmpDir, enableNetworkMonitor: false)
+        let sampleOgg = ws.store.recordingsDirectory.appendingPathComponent("valid_clip.ogg")
+        try OggOpusMuxer.muxPackets([Data([0xF8]), Data([0xF8]), Data([0xF8])]).write(to: sampleOgg)
+
+        let recA = ws.store.upsert(RecordingItem(id: "rec-a", title: "Recording A", durationMs: 5000, syncStatus: .synced, cloudRevision: 1), markPendingSync: false)
+        let recB = ws.store.upsert(RecordingItem(id: "rec-b", title: "Recording B", durationMs: 5000, syncStatus: .synced, cloudRevision: 2), markPendingSync: false)
+        let recC = ws.store.upsert(RecordingItem(id: "rec-c", title: "Recording C", durationMs: 5000, syncStatus: .synced, cloudRevision: 3), markPendingSync: false)
+
+        var pendingContinuations: [String: [CheckedContinuation<(localURL: URL?, remoteURL: URL?), Error>]] = [:]
+        ws.audioResolverOverrideForTesting = { id in
+            try await withCheckedThrowingContinuation { cont in
+                pendingContinuations[id, default: []].append(cont)
+            }
+        }
+
+        // 1. User opens A and taps Play (stalls loading); switches to B and taps Play (stalls loading); switches to C without tapping Play.
+        ws.selectedRecordingId = recA.id
+        ws.requestTogglePlayback(for: recA)
+        XCTAssertEqual(ws.loadingPlaybackRecordingId, recA.id)
+
+        ws.selectedRecordingId = recB.id
+        XCTAssertNil(ws.loadingPlaybackRecordingId, "Leaving A immediately cancels A's pending load")
+        ws.requestTogglePlayback(for: recB)
+        XCTAssertEqual(ws.loadingPlaybackRecordingId, recB.id)
+
+        ws.selectedRecordingId = recC.id
+        XCTAssertNil(ws.loadingPlaybackRecordingId, "Leaving B for C immediately cancels B's pending load")
+        await Task.yield()
+
+        // Both stalled network callbacks for A and B arrive late while user is viewing C -> MUST NOT ghost-play!
+        for id in [recA.id, recB.id] {
+            for cont in pendingContinuations.removeValue(forKey: id) ?? [] {
+                cont.resume(returning: (sampleOgg, nil))
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(ws.playback.activeRecordingId, "Late arrivals from A or B must never start playing while viewing C")
+        XCTAssertFalse(ws.playback.isPlaying)
+
+        // 2. Tapping Play on C and tapping Play a second time while loading cancels loading cleanly
+        ws.requestTogglePlayback(for: recC)
+        XCTAssertEqual(ws.loadingPlaybackRecordingId, recC.id)
+        await Task.yield()
+        ws.requestTogglePlayback(for: recC)
+        XCTAssertNil(ws.loadingPlaybackRecordingId, "Second tap on loading spinner cancels pending playback")
+        for cont in pendingContinuations.removeValue(forKey: recC.id) ?? [] {
+            cont.resume(returning: (sampleOgg, nil))
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(ws.playback.activeRecordingId)
+
+        // 3. Normal tap on C while staying on C loads and plays C, and cloud UUID rekey preserves active playback
+        ws.requestTogglePlayback(for: recC)
+        await Task.yield()
+        for cont in pendingContinuations.removeValue(forKey: recC.id) ?? [] {
+            cont.resume(returning: (sampleOgg, nil))
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(ws.playback.activeRecordingId, recC.id)
+
+        ws.store.rekeyRecording(from: recC.id, to: "rec-c-cloud")
+        XCTAssertEqual(ws.selectedRecordingId, "rec-c-cloud")
+        XCTAssertEqual(ws.playback.activeRecordingId, "rec-c-cloud", "Rekeying active recording must NOT kill ongoing playback")
+
+        // Leaving C to nil (e.g. iOS back button to Library) stops playback immediately
+        ws.selectedRecordingId = nil
+        XCTAssertNil(ws.playback.activeRecordingId)
+        XCTAssertFalse(ws.playback.isPlaying)
+
+        // 4. Remote stream initialSeekMs + skip(+-15s) while buffering preserves playhead offset, and macOS tab switch stops buffering stream
+        let recStream = ws.store.upsert(RecordingItem(id: "rec-stream", title: "Remote Stream", durationMs: 1_200_000, syncStatus: .synced, cloudRevision: 4), markPendingSync: false)
+        ws.selectedTab = .library
+        ws.selectedRecordingId = recStream.id
+        ws.requestSeekAndPlay(for: recStream, targetMs: 600_000, autoStart: true)
+        await Task.yield()
+        for cont in pendingContinuations.removeValue(forKey: recStream.id) ?? [] {
+            cont.resume(returning: (nil, URL(string: "https://soundbean.local/media/rec-stream.m4a")!))
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(ws.playback.activeRecordingId, recStream.id)
+        XCTAssertTrue(ws.playback.isBuffering, "Unresolved remote AVPlayer starts in isBuffering == true")
+        XCTAssertEqual(ws.playback.currentTimeMs, 600_000)
+
+        ws.playback.skip(deltaMs: 15_000)
+        XCTAssertEqual(ws.playback.currentTimeMs, 615_000, "+15s skip while buffering must advance from 10:00 to 10:15, never reset to 00:15")
+        ws.playback.skip(deltaMs: -30_000)
+        XCTAssertEqual(ws.playback.currentTimeMs, 585_000, "-30s skip while buffering must move to 09:45, never reset to 00:00")
+
+        ws.selectedTab = .settings
+        XCTAssertNil(ws.playback.activeRecordingId, "Switching away from Library while remote stream is still buffering stops playback")
+        XCTAssertFalse(ws.playback.isBuffering)
+    }
 }
 #endif

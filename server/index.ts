@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { timingSafeEqual, createHash, randomBytes, randomUUID } from "node:crypto";
+import { timingSafeEqual, createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { open, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,12 +56,79 @@ export function sanitizeSpeakerAliases(
 }
 
 export function isValidRecordingS3Key(recordingId: string, key: string): boolean {
-  const re = new RegExp(`^recordings/${recordingId}/audio\\.(ogg|opus|m4a|mp3|mp4|aac|wav|caf)$`, "i");
+  const re = new RegExp(`^recordings/${recordingId}/audio(?:-64k)?\\.(ogg|opus|m4a|mp3|mp4|aac|wav|caf)$`, "i");
   return re.test(key);
 }
 
 export function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+export function audioMimeTypeForKey(key: string): string {
+  const ext = key.split(".").pop()?.toLowerCase() || "";
+  switch (ext) {
+    case "m4a":
+      return "audio/mp4";
+    case "mp4":
+      return "video/mp4";
+    case "mp3":
+      return "audio/mpeg";
+    case "aac":
+      return "audio/aac";
+    case "wav":
+      return "audio/wav";
+    case "caf":
+      return "audio/x-caf";
+    default:
+      return "audio/ogg";
+  }
+}
+
+export function signMediaToken(
+  params: { id: string; method: "GET" | "PUT"; key: string; exp: number },
+  secret: string
+): string {
+  const canonical = `${params.method}\n${params.id.toLowerCase()}\n${params.key}\n${params.exp}`;
+  return createHmac("sha256", secret).update(canonical, "utf8").digest("hex");
+}
+
+export function verifyMediaToken(
+  params: { id: string; method: "GET" | "PUT"; key: string; exp: number; sig: string; nowSec?: number },
+  secret: string
+): boolean {
+  if (!secret || !UUID_RE.test(params.id) || !isValidRecordingS3Key(params.id, params.key)) {
+    return false;
+  }
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(params.exp) || params.exp <= nowSec) {
+    return false;
+  }
+  const expected = signMediaToken(params, secret);
+  return safeEqualStrings(params.sig, expected);
+}
+
+export function buildSignedMediaUrl(
+  origin: string,
+  id: string,
+  method: "GET" | "PUT",
+  key: string,
+  ttlSeconds: number,
+  secret: string
+): string {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const sig = signMediaToken({ id, method, key, exp }, secret);
+  return `${cleanOrigin}/media/${encodeURIComponent(id.toLowerCase())}?key=${encodeURIComponent(key)}&exp=${exp}&sig=${sig}`;
+}
+
+const fallbackBootMediaSecret = randomBytes(32).toString("hex");
+function getMediaSigningSecret(): string {
+  return (
+    Bun.env.MEDIA_SIGNING_SECRET?.trim() ||
+    Bun.env.S3_SECRET_ACCESS_KEY?.trim() ||
+    Bun.env.DATABASE_URL?.trim() ||
+    fallbackBootMediaSecret
+  );
 }
 
 export function safeEqualStrings(a: string, b: string): boolean {
@@ -313,7 +380,15 @@ export function resolvePublicOrigin(reqUrl: string, headers: { host?: string }, 
   if (h && !h.startsWith("localhost") && !h.startsWith("127.0.0.1") && !h.startsWith("0.0.0.0")) {
     return `https://${h}`;
   }
-  return new URL(reqUrl).origin.replace(/^http:/, "https:");
+  const parsed = new URL(reqUrl);
+  if (
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "0.0.0.0"
+  ) {
+    return parsed.origin;
+  }
+  return parsed.origin.replace(/^http:/, "https:");
 }
 
 function getS3(): InstanceType<typeof Bun.S3Client> | null {
@@ -645,6 +720,125 @@ app.get("/v1/feishu/oauth/callback", async (c) => {
 
   const safeUser = userName ? `（${escapeHtml(String(userName))}）` : "";
   return c.html(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SoundBean · 飞书已连接</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#fcfcfc;color:#1c1c1c;display:flex;align-items:center;justify-content:center;min-height:90vh;margin:0;text-align:center}a{display:inline-block;margin-top:18px;padding:12px 24px;border-radius:999px;background:#1c1c1c;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div><h2>飞书妙记已连接${safeUser}</h2><p>你的 iPhone 与 Mac 现已共享飞书妙记同步权限。</p><a href="soundbean://feishu-connected">返回 SoundBean</a></div></body></html>`);
+});
+
+export async function proxySignedMediaGet(
+  req: Request,
+  key: string,
+  upstreamUrl: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const isHead = req.method === "HEAD";
+  const fwdHeaders = new Headers();
+  fwdHeaders.set("Accept-Encoding", "identity");
+  const range = req.headers.get("range");
+  const ifRange = req.headers.get("if-range");
+  if (range) fwdHeaders.set("Range", range);
+  if (ifRange) fwdHeaders.set("If-Range", ifRange);
+
+  let upstream: Response;
+  try {
+    upstream = await fetchImpl(upstreamUrl, {
+      method: isHead ? "HEAD" : "GET",
+      headers: fwdHeaders,
+      signal: req.signal,
+    });
+  } catch (err: any) {
+    if (req.signal?.aborted || err?.name === "AbortError") {
+      return new Response(null, { status: 499 });
+    }
+    return Response.json({ ok: false, error: "media_upstream_unreachable" }, { status: 502 });
+  }
+
+  if (!upstream.ok && upstream.status !== 206 && upstream.status !== 304 && upstream.status !== 416) {
+    await upstream.body?.cancel().catch(() => {});
+    return Response.json(
+      { ok: false, error: `media_upstream_${upstream.status}` },
+      { status: upstream.status === 404 ? 404 : 502 }
+    );
+  }
+
+  const outHeaders = new Headers();
+  const rawType = upstream.headers.get("content-type") || "";
+  outHeaders.set(
+    "Content-Type",
+    !rawType || rawType === "application/octet-stream" ? audioMimeTypeForKey(key) : rawType
+  );
+  for (const h of ["content-length", "content-range", "etag", "last-modified"]) {
+    const val = upstream.headers.get(h);
+    if (val) outHeaders.set(h, val);
+  }
+  outHeaders.set("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
+  outHeaders.set("Cache-Control", "private, max-age=3600");
+
+  return new Response(isHead || upstream.status === 416 ? null : upstream.body, {
+    status: upstream.status,
+    headers: outHeaders,
+  });
+}
+
+// Same-origin HMAC-signed S3 streaming & upload gateway (bypasses slow/blocked client direct connections to *.t3.storageapi.dev)
+app.on(["GET", "HEAD"], "/media/:id", async (c) => {
+  const id = c.req.param("id");
+  const key = c.req.query("key") || "";
+  const exp = Number(c.req.query("exp") || 0);
+  const sig = c.req.query("sig") || "";
+  if (!verifyMediaToken({ id, method: "GET", key, exp, sig }, getMediaSigningSecret())) {
+    return c.json({ ok: false, error: "invalid_or_expired_media_signature" }, 403);
+  }
+  const s3 = getS3();
+  if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
+
+  const isHead = c.req.method === "HEAD";
+  const upstreamUrl = s3.presign(key, { method: isHead ? "HEAD" : "GET", expiresIn: 300 });
+  return proxySignedMediaGet(c.req.raw, key, upstreamUrl);
+});
+
+app.put("/media/:id", async (c) => {
+  const id = c.req.param("id");
+  const key = c.req.query("key") || "";
+  const exp = Number(c.req.query("exp") || 0);
+  const sig = c.req.query("sig") || "";
+  if (!verifyMediaToken({ id, method: "PUT", key, exp, sig }, getMediaSigningSecret())) {
+    return c.json({ ok: false, error: "invalid_or_expired_media_signature" }, 403);
+  }
+  const declaredLen = Number(c.req.header("content-length") || 0);
+  if (declaredLen > FEISHU_MAX_UPLOAD_BYTES) {
+    return c.json({ ok: false, error: "file_too_large" }, 413);
+  }
+  if (!c.req.raw.body) return c.json({ ok: false, error: "empty_upload_body" }, 400);
+  const s3 = getS3();
+  if (!s3) return c.json({ ok: false, error: "s3_unconfigured" }, 503);
+
+  const tmpPath = join(tmpdir(), `sb-put-${id}-${randomBytes(4).toString("hex")}.bin`);
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(tmpPath, "w");
+    const reader = c.req.raw.body.getReader();
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > FEISHU_MAX_UPLOAD_BYTES) {
+          await reader.cancel().catch(() => {});
+          return c.json({ ok: false, error: "file_too_large" }, 413);
+        }
+        await fh.write(value);
+      }
+    }
+    if (total <= 0) {
+      return c.json({ ok: false, error: "empty_upload_body" }, 400);
+    }
+    await fh.close();
+    fh = null;
+    await s3.write(key, Bun.file(tmpPath), { type: audioMimeTypeForKey(key) });
+    return c.json({ ok: true, key, sizeBytes: total });
+  } finally {
+    await fh?.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+  }
 });
 
 // Auth middleware for all /v1/* endpoints below
@@ -1039,9 +1233,11 @@ app.delete("/v1/recordings/:id", async (c) => {
   if (s3Key) {
     const s3 = getS3();
     if (s3) {
-      try {
-        await s3.delete(String(s3Key));
-      } catch {}
+      await s3.delete(String(s3Key)).catch(() => {});
+      const legacyOrigKey = `recordings/${id.toLowerCase()}/audio.m4a`;
+      if (String(s3Key) !== legacyOrigKey) {
+        await s3.delete(legacyOrigKey).catch(() => {});
+      }
     }
   }
   return c.json({ ok: true });
@@ -1065,8 +1261,13 @@ app.post("/v1/recordings/:id/upload-url", async (c) => {
     return c.json({ ok: false, error: "file_too_large" }, 413);
   }
 
-  const key = `recordings/${id}/audio.${ext}`;
-  const uploadUrl = s3.presign(key, { method: "PUT", expiresIn: 1800 });
+  const key = `recordings/${id.toLowerCase()}/audio.${ext}`;
+  const origin = resolvePublicOrigin(
+    c.req.url,
+    { host: c.req.header("host") },
+    Bun.env.PUBLIC_ORIGIN || Bun.env.RAILWAY_PUBLIC_DOMAIN
+  );
+  const uploadUrl = buildSignedMediaUrl(origin, id, "PUT", key, 1800, getMediaSigningSecret());
   return c.json({ ok: true, key, ext, uploadUrl, expiresIn: 1800 });
 });
 
@@ -1120,7 +1321,12 @@ app.get("/v1/recordings/:id/play-url", async (c) => {
     const fmt = ALLOWED_AUDIO_EXTS.has(String(row.audio_format || "").toLowerCase())
       ? String(row.audio_format).toLowerCase()
       : (ALLOWED_AUDIO_EXTS.has(extFromKey) ? extFromKey : "ogg");
-    const playUrl = s3.presign(key, { method: "GET", expiresIn: 3600 });
+    const origin = resolvePublicOrigin(
+      c.req.url,
+      { host: c.req.header("host") },
+      Bun.env.PUBLIC_ORIGIN || Bun.env.RAILWAY_PUBLIC_DOMAIN
+    );
+    const playUrl = buildSignedMediaUrl(origin, id, "GET", key, 3600, getMediaSigningSecret());
     return c.json({ ok: true, source: "s3", format: fmt, playUrl, expiresIn: 3600 });
   }
 
@@ -1752,42 +1958,14 @@ async function runFfmpegCommand(args: string[], timeoutMs = 300_000): Promise<{ 
 }
 
 /**
- * Extracts pure audio from any Feishu video/audio file (`.mp4`, `.m4a`, `.mp3`, `.wav`, `.ogg`)
- * into a fast-start `.m4a` (`ftyp`) container:
- * 1. Tries zero-reencode stream copy (`-vn -map 0:a:0 -c:a copy -movflags +faststart`) for instant AAC extraction.
- * 2. Falls back to clean mono 24kHz 64kbps AAC (`-c:a aac -b:a 64k`) when input codec is non-AAC.
+ * Extracts and compacts pure speech audio from any Feishu video/audio file (`.mp4`, `.m4a`, `.mp3`, `.wav`, `.ogg`)
+ * into a compact `24 kHz` mono `64 kbps` AAC fast-start `.m4a` (`ftyp`, `moov` at byte 0) container (~480 KB/min).
  */
 export async function extractAudioM4aWithFfmpeg(
   sourcePath: string,
   destM4aPath: string,
   ffmpegBin: string = Bun.which("ffmpeg") || "ffmpeg"
 ): Promise<number> {
-  const copyAttempt = await runFfmpegCommand([
-    ffmpegBin,
-    "-y",
-    "-nostdin",
-    "-loglevel",
-    "error",
-    "-i",
-    sourcePath,
-    "-vn",
-    "-map",
-    "0:a:0",
-    "-c:a",
-    "copy",
-    "-movflags",
-    "+faststart",
-    "-f",
-    "ipod",
-    destM4aPath,
-  ]);
-  if (copyAttempt.code === 0) {
-    const info = await stat(destM4aPath).catch(() => null);
-    if (info && info.size >= 128) {
-      return info.size;
-    }
-  }
-
   await unlink(destM4aPath).catch(() => {});
   const transcodeAttempt = await runFfmpegCommand([
     ffmpegBin,
@@ -1816,7 +1994,7 @@ export async function extractAudioM4aWithFfmpeg(
   ]);
   const info = await stat(destM4aPath).catch(() => null);
   if (transcodeAttempt.code !== 0 || !info || info.size < 128) {
-    throw new Error(`ffmpeg_extract_failed: ${transcodeAttempt.stderr || copyAttempt.stderr || transcodeAttempt.code}`);
+    throw new Error(`ffmpeg_extract_failed: ${transcodeAttempt.stderr || transcodeAttempt.code}`);
   }
   return info.size;
 }
@@ -2012,6 +2190,71 @@ function enqueueFeishuMediaArchive(recordingId: string, minuteToken: string) {
     });
 }
 
+function enqueueOversizedS3AudioCompact(recordingId: string) {
+  if (!recordingId || queuedFeishuArchiveIds.has(recordingId)) return;
+  if ((feishuArchiveCooldownUntil.get(recordingId) || 0) > Date.now()) return;
+
+  queuedFeishuArchiveIds.add(recordingId);
+  feishuArchiveQueueTail = feishuArchiveQueueTail
+    .catch(() => {})
+    .then(async () => {
+      const s3 = getS3();
+      if (!s3 || !Bun.which("ffmpeg")) return;
+      const sql = await getDb();
+      const rows = await sql`
+        SELECT id, audio_s3_key, size_bytes, deleted_at
+        FROM recordings
+        WHERE id = ${recordingId}
+        LIMIT 1
+      `;
+      const row = rows[0];
+      if (!row || row.deleted_at || !row.audio_s3_key) return;
+      const oldKey = String(row.audio_s3_key);
+      const newKey = `recordings/${recordingId.toLowerCase()}/audio-64k.m4a`;
+      const oldBytes = Number(row.size_bytes || 0);
+      const uid = `${recordingId}-${randomBytes(4).toString("hex")}`;
+      const tmpIn = join(tmpdir(), `sb-compact-in-${uid}.m4a`);
+      const tmpOut = join(tmpdir(), `sb-compact-out-${uid}.m4a`);
+      try {
+        const internalGetUrl = s3.presign(oldKey, { method: "GET", expiresIn: 600 });
+        await downloadHttpsMediaToFile(internalGetUrl, tmpIn);
+        const newBytes = await extractAudioM4aWithFfmpeg(tmpIn, tmpOut);
+        if (oldBytes > 0 && newBytes >= oldBytes * 0.88) {
+          feishuArchiveCooldownUntil.set(recordingId, Date.now() + 24 * 60 * 60 * 1000);
+          return;
+        }
+        await s3.write(newKey, Bun.file(tmpOut), { type: "audio/mp4" });
+        const updated = await sql`
+          UPDATE recordings
+          SET audio_s3_key = ${newKey},
+              size_bytes = ${newBytes},
+              revision = nextval('sync_revision_seq'),
+              updated_at = now()
+          WHERE id = ${recordingId} AND deleted_at IS NULL
+          RETURNING id
+        `;
+        if (updated.length === 0) {
+          await s3.delete(newKey).catch(() => {});
+          return;
+        }
+        if (oldKey !== newKey) {
+          // Drain old key after 5 minutes so any AVPlayer currently Range-streaming oldKey never experiences a mid-stream byte shift.
+          const timer = setTimeout(() => {
+            s3.delete(oldKey).catch(() => {});
+          }, 5 * 60 * 1000);
+          (timer as any).unref?.();
+        }
+      } catch (err: any) {
+        feishuArchiveCooldownUntil.set(recordingId, Date.now() + 30 * 60 * 1000);
+        console.warn(`[soundbean-api] compact oversized S3 audio failed for ${recordingId}:`, err?.message || err);
+      } finally {
+        queuedFeishuArchiveIds.delete(recordingId);
+        await unlink(tmpIn).catch(() => {});
+        await unlink(tmpOut).catch(() => {});
+      }
+    });
+}
+
 app.post("/v1/recordings/:id/push-to-feishu", async (c) => {
   const id = c.req.param("id");
   if (!UUID_RE.test(id)) return c.json({ ok: false, error: "invalid_uuid" }, 400);
@@ -2033,12 +2276,13 @@ if (import.meta.main) {
   Bun.serve({
     port,
     hostname: "0.0.0.0",
+    maxRequestBodySize: FEISHU_MAX_UPLOAD_BYTES,
+    idleTimeout: 120,
     fetch: app.fetch,
   });
   console.log(`[soundbean-api] listening on 0.0.0.0:${port}`);
 
-  // Periodic background sweeper resumes Feishu Minutes artifact polling across container restarts.
-  setInterval(async () => {
+  const runBackgroundMediaSweep = async () => {
     try {
       const sql = await getDb();
       const pending = await sql`
@@ -2083,6 +2327,33 @@ if (import.meta.main) {
         enqueued += 1;
         if (enqueued >= 3) break;
       }
+
+      // Auto-compact previously archived oversized high-bitrate (>96 kbps, >2 MB) Feishu `.m4a` files down to 64kbps speech AAC.
+      const oversized = await sql`
+        SELECT id
+        FROM recordings
+        WHERE source = 'feishu_minutes'
+          AND audio_s3_key IS NOT NULL
+          AND audio_s3_key NOT LIKE '%/audio-64k.m4a'
+          AND audio_format = 'm4a'
+          AND duration_ms >= 30000
+          AND size_bytes > GREATEST(2097152::bigint, (duration_ms::bigint * 12))
+          AND deleted_at IS NULL
+        ORDER BY size_bytes DESC
+        LIMIT 50
+      `;
+      let compactQueued = 0;
+      for (const row of oversized) {
+        const recId = String(row.id || "");
+        if (!recId || queuedFeishuArchiveIds.has(recId)) continue;
+        if ((feishuArchiveCooldownUntil.get(recId) || 0) > now) continue;
+        enqueueOversizedS3AudioCompact(recId);
+        compactQueued += 1;
+        if (compactQueued >= 2) break;
+      }
     } catch {}
-  }, 60_000);
+  };
+
+  setTimeout(runBackgroundMediaSweep, 8_000);
+  setInterval(runBackgroundMediaSweep, 60_000);
 }

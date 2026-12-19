@@ -404,25 +404,35 @@ struct CircleIconButton: View {
     var prominent: Bool = false
     var glass: Bool = false
     var tint: Color? = nil
+    var busy: Bool = false
     let action: () -> Void
 
     @Environment(\.displayScale) private var scale
 
     var body: some View {
+        let fg = prominent ? Palette.onInk : (tint ?? Palette.ink)
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: iconSize, weight: prominent ? .semibold : .medium))
-                .foregroundStyle(prominent ? Palette.onInk : (tint ?? Palette.ink))
-                .frame(width: diameter, height: diameter)
-                .background {
-                    if prominent {
-                        Circle().fill(tint ?? Palette.ink)
-                    } else if !glass {
-                        Circle().fill(Palette.surface)
-                            .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
-                    }
+            Group {
+                if busy {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(fg)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: iconSize, weight: prominent ? .semibold : .medium))
+                        .foregroundStyle(fg)
                 }
-                .contentShape(Circle())
+            }
+            .frame(width: diameter, height: diameter)
+            .background {
+                if prominent {
+                    Circle().fill(tint ?? Palette.ink)
+                } else if !glass {
+                    Circle().fill(Palette.surface)
+                        .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
+                }
+            }
+            .contentShape(Circle())
         }
         .buttonStyle(TactilePressStyle())
         .modifier(OptionalCircleGlassModifier(enabled: glass && !prominent))

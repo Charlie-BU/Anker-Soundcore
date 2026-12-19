@@ -34,6 +34,11 @@ struct RecordingStudioView: View {
         workspace.playback.activeRecordingId == recordingId && workspace.playback.isPlaying
     }
 
+    private var isLoadingThisPlayback: Bool {
+        workspace.loadingPlaybackRecordingId?.caseInsensitiveCompare(recordingId) == .orderedSame
+            || (workspace.playback.activeRecordingId == recordingId && workspace.playback.isBuffering)
+    }
+
     private var currentPlayMs: Int {
         workspace.playback.activeRecordingId == recordingId ? workspace.playback.currentTimeMs : 0
     }
@@ -85,6 +90,11 @@ struct RecordingStudioView: View {
             }
             .task(id: rec.localAudioFilename) {
                 loadWaveform(for: rec)
+            }
+            .task(id: rec.id) {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                workspace.syncEngine.prefetchAudioInBackground(recordingId: rec.id)
             }
         } else {
             BlankSlate(symbol: "waveform.slash", title: "该记录不存在或已被移除")
@@ -391,7 +401,7 @@ struct RecordingStudioView: View {
             FlowRow(spacing: 7, lineSpacing: 7) {
                 ForEach(rec.highlightsMs, id: \.self) { pinMs in
                     Button {
-                        Task { @MainActor in await workspace.seekAndPlay(for: rec, targetMs: pinMs) }
+                        workspace.requestSeekAndPlay(for: rec, targetMs: pinMs)
                     } label: {
                         HStack(spacing: 4.5) {
                             Image(systemName: "star.fill")
@@ -416,7 +426,7 @@ struct RecordingStudioView: View {
                     let isActiveSeg = workspace.playback.activeRecordingId == rec.id
                         && currentPlayMs >= seg.startMs && currentPlayMs < max(seg.startMs + 600, seg.endMs)
                     Button {
-                        Task { @MainActor in await workspace.seekAndPlay(for: rec, targetMs: seg.startMs) }
+                        workspace.requestSeekAndPlay(for: rec, targetMs: seg.startMs)
                     } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 14) {
                             Text(RecordingItem.formatTimestamp(ms: seg.startMs))
@@ -551,7 +561,7 @@ struct RecordingStudioView: View {
                             ForEach(digest.chapters) { ch in
                                 Button {
                                     if let ms = ch.startMs {
-                                        Task { @MainActor in await workspace.seekAndPlay(for: rec, targetMs: ms) }
+                                        workspace.requestSeekAndPlay(for: rec, targetMs: ms)
                                     }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
@@ -706,9 +716,7 @@ struct RecordingStudioView: View {
                         .onEnded { value in
                             let ratio = min(1.0, max(0.0, value.location.x / width))
                             let targetMs = Int(ratio * Double(effectiveDurationMs))
-                            Task { @MainActor in
-                                await workspace.seekAndPlay(for: rec, targetMs: targetMs, autoStart: false)
-                            }
+                            workspace.requestSeekAndPlay(for: rec, targetMs: targetMs, autoStart: false)
                         }
                 )
             }
@@ -744,12 +752,13 @@ struct RecordingStudioView: View {
 
                 CircleIconButton(
                     symbol: isPlayingThis ? "pause.fill" : "play.fill",
-                    label: isPlayingThis ? "暂停" : "播放",
+                    label: isLoadingThisPlayback ? "正在缓冲（点击取消）" : (isPlayingThis ? "暂停" : "播放"),
                     diameter: 48,
                     iconSize: 18,
-                    prominent: true
+                    prominent: true,
+                    busy: isLoadingThisPlayback
                 ) {
-                    Task { @MainActor in await workspace.togglePlayback(for: rec) }
+                    workspace.requestTogglePlayback(for: rec)
                 }
 
                 CircleIconButton(symbol: "goforward.15", label: "前进 15 秒", diameter: 38, iconSize: 16) {
@@ -779,12 +788,10 @@ struct RecordingStudioView: View {
     }
 
     private func skipInStudio(rec: RecordingItem, deltaMs: Int) {
-        if workspace.playback.activeRecordingId == rec.id {
+        if workspace.playback.activeRecordingId?.caseInsensitiveCompare(rec.id) == .orderedSame {
             workspace.playback.skip(deltaMs: deltaMs)
         } else {
-            Task { @MainActor in
-                await workspace.seekAndPlay(for: rec, targetMs: max(0, deltaMs), autoStart: true)
-            }
+            workspace.requestSeekAndPlay(for: rec, targetMs: max(0, deltaMs), autoStart: true)
         }
     }
 

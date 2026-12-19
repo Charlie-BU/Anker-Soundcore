@@ -71,6 +71,7 @@ private struct RemoteSyncPayload: Decodable {
 final class SyncEngine {
     static let quietOfflineGrace: Duration = .seconds(10)
     private static let allowedAudioFormats: Set<String> = ["ogg", "opus", "m4a", "mp3", "mp4", "aac", "wav", "caf"]
+    private static let nativeStreamableFormats: Set<String> = ["m4a", "mp3", "aac", "wav", "caf", "mp4"]
 
     var onRemoteDeleted: (@MainActor (String) -> Void)?
 
@@ -87,6 +88,7 @@ final class SyncEngine {
     private var feishuPollTask: Task<Void, Never>?
     /// Recently uploaded D3200 recording IDs awaiting Railway's asynchronous auto-push to assign `feishuMinuteToken`.
     private var pendingFeishuAutoPushIds: [String: Date] = [:]
+    private var inFlightCacheTasks: [String: Task<URL, Error>] = [:]
     private var syncQueued = false
 
     init(store: RecordingStore) {
@@ -213,6 +215,7 @@ final class SyncEngine {
     }
 
     func signOut() {
+        cancelInFlightCacheDownloads()
         KeychainStore.clearCloudSession(appSupportDirectory: store.baseDirectory)
         store.lastSyncRevision = 0
         session = nil
@@ -397,8 +400,8 @@ final class SyncEngine {
                         ? ((try? OpusCodec.ensureOggURL(for: localURL)) ?? localURL)
                         : localURL
                     let ext = uploadSource.pathExtension.lowercased().isEmpty ? "ogg" : uploadSource.pathExtension.lowercased()
-                    let fileData = try Data(contentsOf: uploadSource)
-                    if !fileData.isEmpty {
+                    let fileSize = (try? uploadSource.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if fileSize > 0 {
                         struct PresignResp: Decodable {
                             let key: String
                             let ext: String
@@ -407,7 +410,7 @@ final class SyncEngine {
                         let presignRaw = try await CloudHTTP.request(
                             path: "/v1/recordings/\(item.id)/upload-url",
                             method: "POST",
-                            jsonObject: ["ext": ext, "sizeBytes": fileData.count],
+                            jsonObject: ["ext": ext, "sizeBytes": fileSize],
                             session: session
                         )
                         let presigned = try JSONDecoder().decode(PresignResp.self, from: presignRaw)
@@ -417,14 +420,14 @@ final class SyncEngine {
                         var putReq = URLRequest(url: putURL)
                         putReq.httpMethod = "PUT"
                         putReq.timeoutInterval = 180
-                        let (_, putResp) = try await URLSession.shared.upload(for: putReq, from: fileData)
+                        let (_, putResp) = try await URLSession.shared.upload(for: putReq, fromFile: uploadSource)
                         let putStatus = (putResp as? HTTPURLResponse)?.statusCode ?? 0
                         guard (200..<300).contains(putStatus) else {
-                            throw CloudClientError.serverError("S3 音频上传失败 (HTTP \(putStatus))")
+                            throw CloudClientError.serverError("云端音频上传失败 (HTTP \(putStatus))")
                         }
                         s3Key = presigned.key
                         format = presigned.ext
-                        byteSize = fileData.count
+                        byteSize = fileSize
                     }
                 }
 
@@ -598,42 +601,21 @@ final class SyncEngine {
         }
     }
 
-    // MARK: - Cloud Audio Playback & Local Caching
+    // MARK: - Cloud Audio Instant Streaming & Background Local Caching
 
-    /// Resolves a playable local file (downloading & caching Railway S3 `.ogg`/`.m4a` with container magic verification)
-    /// or streams Feishu direct fallback media via `AVPlayer` while Railway transcodes `.m4a` to S3 in the background.
-    func resolveAudioForPlayback(recordingId: String) async throws -> (localURL: URL?, remoteURL: URL?) {
-        guard var item = store.recording(byId: recordingId) else {
-            throw CloudClientError.serverError("找不到该录音记录")
-        }
-        if let local = store.localAudioURL(for: item) {
-            let ext = local.pathExtension.lowercased()
-            let head = OggOpusMuxer.readFileMagic(at: local) ?? Data()
-            let magic = OggOpusMuxer.detectContainerExtension(head)
-            if (ext == "ogg" && magic != "ogg") || (ext != "opus" && magic == nil) {
-                // Self-heal poisoned local cache on the spot and fetch authoritative cloud audio below.
-                store.healPoisonedAudioCache()
-                item = store.recording(byId: recordingId) ?? item
-            } else {
-                store.touchCachedAudio(for: item)
-                return (local, nil)
-            }
-        }
-        guard let activeSession = session, activeSession.isValid else {
-            throw CloudClientError.notPaired
-        }
+    private struct PlayUrlResponse: Decodable {
+        let source: String
+        let format: String?
+        let playUrl: String
+    }
 
-        struct PlayResp: Decodable {
-            let source: String
-            let format: String?
-            let playUrl: String
-        }
+    private func fetchPlayUrlResponse(recordingId: String, session: CloudSessionCredentials) async throws -> PlayUrlResponse {
         let raw: Data
         do {
             raw = try await CloudHTTP.request(
-                path: "/v1/recordings/\(item.id)/play-url",
+                path: "/v1/recordings/\(recordingId)/play-url",
                 method: "GET",
-                session: activeSession
+                session: session
             )
         } catch let CloudClientError.httpStatus(status, msg) where status == 404 {
             // Reconcile local store immediately if this item was deleted or rekeyed on another device.
@@ -642,20 +624,28 @@ final class SyncEngine {
             }
             throw CloudClientError.httpStatus(status, msg)
         }
-        let resp = try JSONDecoder().decode(PlayResp.self, from: raw)
-        guard let remoteURL = URL(string: resp.playUrl) else {
-            throw CloudClientError.invalidEndpoint
-        }
+        return try JSONDecoder().decode(PlayUrlResponse.self, from: raw)
+    }
 
-        // While Railway is still extracting pure `.m4a` audio to S3 in the background, stream Feishu media directly via AVPlayer
-        // instead of buffering multi-hundred-MB MP4 video into memory or mislabeling it as `.ogg`!
-        if resp.source == "feishu" {
-            startFeishuArtifactPollerIfNeeded()
-            return (nil, remoteURL)
+    private func validatedCachedLocalURL(for item: inout RecordingItem) -> URL? {
+        guard let local = store.localAudioURL(for: item) else { return nil }
+        let ext = local.pathExtension.lowercased()
+        let head = OggOpusMuxer.readFileMagic(at: local) ?? Data()
+        let magic = OggOpusMuxer.detectContainerExtension(head)
+        if (ext == "ogg" && magic != "ogg") || (ext != "opus" && magic == nil) {
+            store.healPoisonedAudioCache()
+            item = store.recording(byId: item.id) ?? item
+            return nil
         }
+        return local
+    }
 
+    private func downloadAndCacheRemoteAudio(recordingId: String, remoteURL: URL) async throws -> URL {
+        try Task.checkCancellation()
         let (tempFileURL, httpResp) = try await URLSession.shared.download(from: remoteURL)
         defer { try? FileManager.default.removeItem(at: tempFileURL) }
+        try Task.checkCancellation()
+
         let code = (httpResp as? HTTPURLResponse)?.statusCode ?? 0
         let downloadedBytes = (try? tempFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard (200..<300).contains(code), downloadedBytes > 0 else {
@@ -667,21 +657,127 @@ final class SyncEngine {
               Self.allowedAudioFormats.contains(detectedExt) else {
             throw CloudClientError.serverError("下载的云端音频格式异常或文件已损坏")
         }
-        let finalExt = detectedExt
 
-        let filename = "\(item.id).\(finalExt)"
+        guard let latestItem = store.recording(byId: recordingId) else {
+            throw CancellationError()
+        }
+        if let alreadyCached = store.localAudioURL(for: latestItem) {
+            return alreadyCached
+        }
+        let filename = "\(latestItem.id).\(detectedExt)"
         let localTarget = store.recordingsDirectory.appendingPathComponent(filename)
         try? FileManager.default.removeItem(at: localTarget)
         try FileManager.default.moveItem(at: tempFileURL, to: localTarget)
-        if finalExt == "ogg" || finalExt == "opus" {
+        if detectedExt == "ogg" || detectedExt == "opus" {
             _ = try OpusCodec.ensurePlayableURL(for: localTarget)
         }
-        store.update(item.id, markPendingSync: false) {
+        store.update(latestItem.id, markPendingSync: false) {
             $0.localAudioFilename = filename
-            $0.audioFormat = finalExt
+            $0.audioFormat = detectedExt
         }
-        store.touchCachedAudio(for: store.recording(byId: item.id) ?? item)
+        store.touchCachedAudio(for: store.recording(byId: latestItem.id) ?? latestItem)
         store.pruneAudioCacheIfNeeded()
+        return localTarget
+    }
+
+    func cancelInFlightCacheDownloads(recordingId: String? = nil) {
+        if let id = recordingId?.lowercased() {
+            inFlightCacheTasks.removeValue(forKey: id)?.cancel()
+        } else {
+            for (_, task) in inFlightCacheTasks { task.cancel() }
+            inFlightCacheTasks.removeAll()
+        }
+    }
+
+    @discardableResult
+    private func enqueueCacheDownload(
+        recordingId: String,
+        remoteURL: URL? = nil,
+        session: CloudSessionCredentials? = nil
+    ) -> Task<URL, Error> {
+        let lowerId = recordingId.lowercased()
+        if let existing = inFlightCacheTasks[lowerId] {
+            return existing
+        }
+        let task = Task<URL, Error> { @MainActor [weak self] in
+            defer { self?.inFlightCacheTasks.removeValue(forKey: lowerId) }
+            guard let self else { throw CancellationError() }
+            let targetURL: URL
+            if let remoteURL {
+                targetURL = remoteURL
+            } else {
+                guard let activeSession = session ?? self.session, activeSession.isValid else {
+                    throw CloudClientError.notPaired
+                }
+                let resp = try await self.fetchPlayUrlResponse(recordingId: lowerId, session: activeSession)
+                guard resp.source == "s3", let url = URL(string: resp.playUrl) else {
+                    throw CloudClientError.invalidEndpoint
+                }
+                targetURL = url
+            }
+            return try await self.downloadAndCacheRemoteAudio(recordingId: lowerId, remoteURL: targetURL)
+        }
+        inFlightCacheTasks[lowerId] = task
+        return task
+    }
+
+    /// Quietly warms the local disk cache when the user opens a recording studio detail screen.
+    func prefetchAudioInBackground(recordingId: String) {
+        let lowerId = recordingId.lowercased()
+        guard inFlightCacheTasks[lowerId] == nil,
+              var item = store.recording(byId: lowerId),
+              validatedCachedLocalURL(for: &item) == nil,
+              item.audioS3Key != nil,
+              let activeSession = session, activeSession.isValid else {
+            return
+        }
+        _ = enqueueCacheDownload(recordingId: lowerId, session: activeSession)
+    }
+
+    /// Resolves audio for instant `< 1s` playback (streaming native `.m4a`/`.mp3` via same-origin HTTP Range while caching in background)
+    /// or downloads to local disk when `requireLocalFile == true` (offline STT) or container is D3200 `.ogg`.
+    func resolveAudioForPlayback(recordingId: String, requireLocalFile: Bool = false) async throws -> (localURL: URL?, remoteURL: URL?) {
+        guard var item = store.recording(byId: recordingId) else {
+            throw CloudClientError.serverError("找不到该录音记录")
+        }
+        if let local = validatedCachedLocalURL(for: &item) {
+            store.touchCachedAudio(for: item)
+            return (local, nil)
+        }
+        let lowerId = item.id.lowercased()
+        if let inFlight = inFlightCacheTasks[lowerId],
+           (requireLocalFile || !Self.nativeStreamableFormats.contains((item.audioFormat ?? "").lowercased())) {
+            let localTarget = try await inFlight.value
+            try Task.checkCancellation()
+            return (localTarget, nil)
+        }
+        guard let activeSession = session, activeSession.isValid else {
+            throw CloudClientError.notPaired
+        }
+
+        let resp = try await fetchPlayUrlResponse(recordingId: item.id, session: activeSession)
+        guard let remoteURL = URL(string: resp.playUrl) else {
+            throw CloudClientError.invalidEndpoint
+        }
+
+        if resp.source == "feishu" {
+            startFeishuArtifactPollerIfNeeded()
+            return (nil, remoteURL)
+        }
+
+        let fmt = (resp.format ?? item.audioFormat ?? "ogg")
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+
+        // Instant `< 1s` Range streaming for native Apple containers (`.m4a`, `.mp3`, `.aac`, `.wav`, `.caf`, `.mp4`),
+        // paired with a non-blocking background download into the 500 MB local cache for instant offline replay next time!
+        if !requireLocalFile && Self.nativeStreamableFormats.contains(fmt) {
+            _ = enqueueCacheDownload(recordingId: lowerId, remoteURL: remoteURL)
+            return (nil, remoteURL)
+        }
+
+        let localTarget = try await enqueueCacheDownload(recordingId: lowerId, remoteURL: remoteURL).value
+        try Task.checkCancellation()
         return (localTarget, nil)
     }
 }

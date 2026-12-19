@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
   app,
   assertSafeExternalHttpsUrl,
+  audioMimeTypeForKey,
+  buildSignedMediaUrl,
   buildVhostEndpoint,
   describeFeishuMediaError,
   downloadHttpsMediaToFile,
@@ -19,11 +21,14 @@ import {
   mergeNumberArrays,
   parseFeishuDurationMs,
   parseFeishuTranscriptText,
+  proxySignedMediaGet,
   resolvePublicOrigin,
   safeEqualStrings,
   sanitizeSpeakerAliases,
   sha256Hex,
+  signMediaToken,
   uploadBytesToFeishuDrive,
+  verifyMediaToken,
 } from "./index";
 
 describe("soundbean-api contracts", () => {
@@ -80,11 +85,14 @@ describe("soundbean-api contracts", () => {
 
     const id = "11111111-2222-3333-4444-555555555555";
     expect(isValidRecordingS3Key(id, `recordings/${id}/audio.ogg`)).toBe(true);
+    expect(isValidRecordingS3Key(id, `recordings/${id}/audio-64k.m4a`)).toBe(true);
     expect(isValidRecordingS3Key(id, `recordings/other-id/audio.ogg`)).toBe(false);
     expect(isValidRecordingS3Key(id, `recordings/${id}/../../secret`)).toBe(false);
 
     expect(resolvePublicOrigin("http://0.0.0.0:3000/v1/pair/invite", { host: "evil.example" }, "soundbean-api-production.up.railway.app"))
       .toBe("https://soundbean-api-production.up.railway.app");
+    expect(resolvePublicOrigin("http://localhost:3000/v1/recordings/1/play-url", { host: "localhost:3000" }))
+      .toBe("http://localhost:3000");
   });
 
   test("HTTP middleware rejects unauthenticated /v1/* and invalid OAuth callback parameters", async () => {
@@ -291,8 +299,12 @@ describe("soundbean-api contracts", () => {
       expect(copySize).toBeGreaterThan(128);
       const m4aHeader1 = await readFile(outCopyM4a);
       expect(Buffer.from(m4aHeader1.subarray(4, 8)).toString("ascii")).toBe("ftyp");
+      const moovOffset1 = Buffer.from(m4aHeader1).indexOf("moov");
+      const mdatOffset1 = Buffer.from(m4aHeader1).indexOf("mdat");
+      expect(moovOffset1).toBeGreaterThan(0);
+      expect(moovOffset1).toBeLessThan(mdatOffset1);
 
-      // 2. Synthesize a raw PCM WAV (cannot be `-c:a copy` muxed into M4A -> exercises automatic AAC fallback)
+      // 2. Synthesize a raw PCM WAV -> 64kbps mono faststart M4A
       const genWav = Bun.spawnSync([
         ffmpeg,
         "-y",
@@ -313,5 +325,108 @@ describe("soundbean-api contracts", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("same-origin HMAC /media/:id signs and verifies method, key, expiry, and MIME types", async () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const key = `recordings/${id}/audio.m4a`;
+    const secret = "unit_test_media_secret_key_0123456789";
+    const urlStr = buildSignedMediaUrl("https://soundbean-api-production.up.railway.app", id, "GET", key, 3600, secret);
+    const parsed = new URL(urlStr);
+    expect(parsed.origin).toBe("https://soundbean-api-production.up.railway.app");
+    expect(parsed.pathname).toBe(`/media/${id}`);
+    const exp = Number(parsed.searchParams.get("exp"));
+    const sig = parsed.searchParams.get("sig") || "";
+
+    expect(verifyMediaToken({ id, method: "GET", key, exp, sig }, secret)).toBe(true);
+    expect(verifyMediaToken({ id, method: "PUT", key, exp, sig }, secret)).toBe(false);
+    expect(verifyMediaToken({ id, method: "GET", key: `recordings/${id}/audio.ogg`, exp, sig }, secret)).toBe(false);
+    expect(verifyMediaToken({ id, method: "GET", key, exp, sig, nowSec: exp + 1 }, secret)).toBe(false);
+    expect(signMediaToken({ id: id.toUpperCase(), method: "GET", key, exp }, secret)).toBe(sig);
+    expect(audioMimeTypeForKey(key)).toBe("audio/mp4");
+    expect(audioMimeTypeForKey(`recordings/${id}/audio.ogg`)).toBe("audio/ogg");
+
+    const unsignedRes = await app.request(`https://soundbean.local/media/${id}?key=${encodeURIComponent(key)}&exp=${exp}&sig=deadbeef`);
+    expect(unsignedRes.status).toBe(403);
+    const unsignedPut = await app.request(`https://soundbean.local/media/${id}?key=${encodeURIComponent(key)}&exp=${exp}&sig=deadbeef`, {
+      method: "PUT",
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect(unsignedPut.status).toBe(403);
+
+    // Validly signed PUT enforces Content-Length limit (413) and empty body check (400)
+    const prevSecret = Bun.env.MEDIA_SIGNING_SECRET;
+    Bun.env.MEDIA_SIGNING_SECRET = secret;
+    try {
+      const signedPutUrl = buildSignedMediaUrl("https://soundbean.local", id, "PUT", key, 300, secret);
+      const tooBigPut = await app.request(signedPutUrl, {
+        method: "PUT",
+        headers: { "content-length": String(600 * 1024 * 1024) },
+        body: new Uint8Array([1]),
+      });
+      expect(tooBigPut.status).toBe(413);
+
+      const emptyPut = await app.request(signedPutUrl, { method: "PUT" });
+      expect(emptyPut.status).toBe(400);
+    } finally {
+      if (prevSecret === undefined) delete Bun.env.MEDIA_SIGNING_SECRET;
+      else Bun.env.MEDIA_SIGNING_SECRET = prevSecret;
+    }
+
+    // proxySignedMediaGet forwards Range / If-Range / identity encoding, passes 206 & 416, and handles scrub AbortError cleanly
+    let seenHeaders: Headers | null = null;
+    const rangeRes = await proxySignedMediaGet(
+      new Request(`https://soundbean.local/media/${id}`, {
+        headers: { Range: "bytes=0-1023", "If-Range": '"etag-abc"' },
+      }),
+      key,
+      "https://mock-s3.example/audio.m4a",
+      (async (_url: any, init?: RequestInit) => {
+        seenHeaders = new Headers(init?.headers);
+        return new Response(new Uint8Array([0x00, 0x00, 0x00, 0x20]), {
+          status: 206,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-range": "bytes 0-3/10000",
+            "content-length": "4",
+            etag: '"etag-abc"',
+          },
+        });
+      }) as unknown as typeof fetch
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(seenHeaders!.get("range")).toBe("bytes=0-1023");
+    expect(seenHeaders!.get("if-range")).toBe('"etag-abc"');
+    expect(seenHeaders!.get("accept-encoding")).toBe("identity");
+    expect(rangeRes.headers.get("content-type")).toBe("audio/mp4");
+    expect(rangeRes.headers.get("content-range")).toBe("bytes 0-3/10000");
+    expect(rangeRes.headers.get("accept-ranges")).toBe("bytes");
+
+    const res416 = await proxySignedMediaGet(
+      new Request(`https://soundbean.local/media/${id}`, { headers: { Range: "bytes=99999-100000" } }),
+      key,
+      "https://mock-s3.example/audio.m4a",
+      (async () =>
+        new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "content-range": "bytes */10000" },
+        })) as unknown as typeof fetch
+    );
+    expect(res416.status).toBe(416);
+    expect(res416.headers.get("content-range")).toBe("bytes */10000");
+
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    const abortedRes = await proxySignedMediaGet(
+      new Request(`https://soundbean.local/media/${id}`, { signal: abortCtrl.signal }),
+      key,
+      "https://mock-s3.example/audio.m4a",
+      (async () => {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }) as unknown as typeof fetch
+    );
+    expect(abortedRes.status).toBe(499);
   });
 });

@@ -91,6 +91,9 @@ final class BeanWorkspace {
         didSet {
             if selectedTab != oldValue {
                 errorBanner = nil
+                if loadingPlaybackRecordingId != nil || playback.isBuffering {
+                    cancelAndStopPlayback()
+                }
             }
         }
     }
@@ -98,9 +101,15 @@ final class BeanWorkspace {
         didSet {
             if selectedRecordingId != oldValue {
                 errorBanner = nil
+                if !isRekeyingSelectedRecording {
+                    cancelAndStopPlayback()
+                }
             }
         }
     }
+    private(set) var loadingPlaybackRecordingId: String?
+    private(set) var playbackGeneration: UInt64 = 0
+    var audioResolverOverrideForTesting: (@MainActor (String) async throws -> (localURL: URL?, remoteURL: URL?))?
     var isShowingScanner = false
     var pendingPairConfirmation: PendingPairConfirmation?
     var bannerMessage: String?
@@ -129,6 +138,8 @@ final class BeanWorkspace {
     private var packetSubId: UUID?
     private var connSubId: UUID?
     private var bannerClearTask: Task<Void, Never>?
+    private var playbackLoadTask: Task<Void, Never>?
+    private var isRekeyingSelectedRecording = false
     private var bindConfirmTimeoutTask: Task<Void, Never>?
     var isAwaitingBindAck = false
     private var explicitUserDisconnect = false
@@ -266,8 +277,13 @@ final class BeanWorkspace {
         store.onRecordingRekeyed = { [weak self] oldId, newId in
             guard let self else { return }
             self.playback.rekeyActiveRecording(from: oldId, to: newId)
+            if self.loadingPlaybackRecordingId?.caseInsensitiveCompare(oldId) == .orderedSame {
+                self.loadingPlaybackRecordingId = newId.lowercased()
+            }
             if self.selectedRecordingId?.caseInsensitiveCompare(oldId) == .orderedSame {
+                self.isRekeyingSelectedRecording = true
                 self.selectedRecordingId = newId
+                self.isRekeyingSelectedRecording = false
             }
         }
         playback.onPlaybackFailed = { [weak self] msg in
@@ -303,8 +319,8 @@ final class BeanWorkspace {
 
         syncEngine.onRemoteDeleted = { [weak self] deletedId in
             guard let self else { return }
-            if self.playback.activeRecordingId == deletedId {
-                self.playback.stop()
+            if self.playback.activeRecordingId == deletedId || self.loadingPlaybackRecordingId == deletedId {
+                self.cancelAndStopPlayback()
             }
             if self.selectedRecordingId == deletedId {
                 self.selectedRecordingId = nil
@@ -1040,8 +1056,9 @@ final class BeanWorkspace {
             store.markBeanFileCloudDeleted(deviceSn: existing?.deviceSn ?? deviceInfo.serialNumber, fileId: fid)
         }
 
-        if playback.activeRecordingId == lower {
-            playback.stop()
+        syncEngine.cancelInFlightCacheDownloads(recordingId: lower)
+        if playback.activeRecordingId == lower || loadingPlaybackRecordingId == lower {
+            cancelAndStopPlayback()
         }
         if selectedRecordingId == lower {
             selectedRecordingId = nil
@@ -1059,10 +1076,11 @@ final class BeanWorkspace {
 
     @discardableResult
     func clearAudioCache() -> Int64 {
+        syncEngine.cancelInFlightCacheDownloads()
         if let activeId = playback.activeRecordingId,
            let rec = store.recording(byId: activeId),
            rec.syncStatus == .synced && rec.audioS3Key != nil {
-            playback.stop()
+            cancelAndStopPlayback()
         }
         let freed = store.clearSyncedAudioCache()
         let mb = Double(freed) / 1_048_576.0
@@ -1504,51 +1522,107 @@ final class BeanWorkspace {
         try? await ble.writeFrame(DeviceCommands.listDeviceLogs())
     }
 
-    // MARK: - Playback, Apple On-Device Fallback STT/Translation/Minutes & Feishu
+    // MARK: - Playback (Generation-Guarded, Re-Entrant Safe) & Apple On-Device Fallback
 
-    func togglePlayback(for item: RecordingItem) async {
+    func cancelAndStopPlayback() {
+        playbackGeneration &+= 1
+        playbackLoadTask?.cancel()
+        playbackLoadTask = nil
+        loadingPlaybackRecordingId = nil
+        playback.stop()
+    }
+
+    func requestTogglePlayback(for item: RecordingItem) {
         errorBanner = nil
-        if playback.activeRecordingId == item.id {
+        if loadingPlaybackRecordingId?.caseInsensitiveCompare(item.id) == .orderedSame {
+            cancelAndStopPlayback()
+            return
+        }
+        if playback.activeRecordingId?.caseInsensitiveCompare(item.id) == .orderedSame {
+            playbackLoadTask?.cancel()
+            playbackLoadTask = nil
+            loadingPlaybackRecordingId = nil
             playback.togglePlayPause()
             return
         }
-        do {
-            let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: item.id)
-            try playback.loadAndPlay(
-                recordingId: item.id,
-                title: item.title,
-                localURL: resolved.localURL,
-                remoteURL: resolved.remoteURL,
-                fallbackDurationMs: item.durationMs
-            )
-        } catch {
-            // Stop any prior recording's active player so stale pause button / wrong duration never coexist with a new failure!
-            playback.stop()
-            showError("播放失败：\(error.localizedDescription)")
-        }
+        startGuardedPlaybackTask(for: item, initialSeekMs: 0, autoPlay: true)
     }
 
-    func seekAndPlay(for item: RecordingItem, targetMs: Int, autoStart: Bool = true) async {
+    func requestSeekAndPlay(for item: RecordingItem, targetMs: Int, autoStart: Bool = true) {
         errorBanner = nil
-        if playback.activeRecordingId == item.id {
+        if playback.activeRecordingId?.caseInsensitiveCompare(item.id) == .orderedSame,
+           loadingPlaybackRecordingId == nil {
             playback.seek(toMs: targetMs)
             if autoStart && !playback.isPlaying {
                 playback.resume()
             }
             return
         }
+        startGuardedPlaybackTask(for: item, initialSeekMs: targetMs, autoPlay: autoStart)
+    }
+
+    private func startGuardedPlaybackTask(for item: RecordingItem, initialSeekMs: Int, autoPlay: Bool) {
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
+        playbackLoadTask?.cancel()
+        playback.stop()
+        loadingPlaybackRecordingId = item.id
+        playbackLoadTask = Task { @MainActor [weak self] in
+            await self?.runGuardedPlaybackLoad(
+                item: item,
+                generation: gen,
+                initialSeekMs: initialSeekMs,
+                autoPlay: autoPlay
+            )
+        }
+    }
+
+    private func runGuardedPlaybackLoad(
+        item: RecordingItem,
+        generation: UInt64,
+        initialSeekMs: Int,
+        autoPlay: Bool
+    ) async {
+        let targetId = item.id
+        defer {
+            if playbackGeneration == generation {
+                loadingPlaybackRecordingId = nil
+                playbackLoadTask = nil
+            }
+        }
         do {
-            let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: item.id)
+            let resolved: (localURL: URL?, remoteURL: URL?)
+            if let override = audioResolverOverrideForTesting {
+                resolved = try await override(targetId)
+            } else {
+                resolved = try await syncEngine.resolveAudioForPlayback(recordingId: targetId)
+            }
+            let currentItem = store.recording(byId: targetId)
+                ?? (selectedRecordingId.flatMap { store.recording(byId: $0) }.flatMap { cand in
+                    (cand.feishuMinuteToken != nil && cand.feishuMinuteToken == item.feishuMinuteToken)
+                        || (cand.deviceFileId != nil && cand.deviceFileId == item.deviceFileId) ? cand : nil
+                })
+            let effectiveId = currentItem?.id ?? targetId
+            guard !Task.isCancelled,
+                  playbackGeneration == generation,
+                  selectedRecordingId?.caseInsensitiveCompare(effectiveId) == .orderedSame else {
+                return
+            }
             try playback.loadAndPlay(
-                recordingId: item.id,
-                title: item.title,
+                recordingId: effectiveId,
+                title: currentItem?.title ?? item.title,
                 localURL: resolved.localURL,
                 remoteURL: resolved.remoteURL,
-                fallbackDurationMs: item.durationMs,
-                autoPlay: autoStart
+                fallbackDurationMs: currentItem?.durationMs ?? item.durationMs,
+                initialSeekMs: initialSeekMs,
+                autoPlay: autoPlay
             )
-            playback.seek(toMs: targetMs)
+        } catch is CancellationError {
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled, playbackGeneration == generation else { return }
             playback.stop()
             showError("播放失败：\(error.localizedDescription)")
         }
@@ -1561,7 +1635,7 @@ final class BeanWorkspace {
         defer { isTranscribingIds.remove(id) }
 
         do {
-            let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: id)
+            let resolved = try await syncEngine.resolveAudioForPlayback(recordingId: id, requireLocalFile: true)
             guard let localURL = resolved.localURL else {
                 showError("飞书妙记正在后台转存音频，完成后即可离线转写。")
                 return
