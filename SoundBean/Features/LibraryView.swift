@@ -82,7 +82,7 @@ struct LibraryView: View {
                 }
                 .padding(.horizontal, embeddedInSplit ? 12 : 16)
                 .padding(.top, embeddedInSplit ? 10 : 8)
-                .padding(.bottom, embeddedInSplit ? 24 : 32)
+                .padding(.bottom, embeddedInSplit ? 24 : 48)
             }
             .refreshable {
                 if workspace.ble.isConnected {
@@ -124,16 +124,13 @@ struct LibraryView: View {
 
     private var macListHeader: some View {
         VStack(spacing: 11) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
                 Text(filter.rawValue)
                     .font(Typo.sectionTitle)
                     .foregroundStyle(Palette.ink)
                 Text("\(totalFilteredCount)")
-                    .font(Typo.badgeStrong.monospacedDigit())
+                    .font(Typo.sublabel.monospacedDigit())
                     .foregroundStyle(Palette.inkTertiary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(Palette.canvas, in: Capsule())
 
                 Spacer()
 
@@ -142,7 +139,12 @@ struct LibraryView: View {
                         .controlSize(.small)
                 }
 
-                Menu {
+                CircleMenuButton(
+                    symbol: "plus",
+                    label: "快捷导入与同步",
+                    diameter: 32,
+                    iconSize: 13.5
+                ) {
                     Button("扫描连接录音豆", systemImage: "dot.radiowaves.left.and.right") {
                         workspace.isShowingScanner = true
                     }
@@ -152,19 +154,7 @@ struct LibraryView: View {
                     Button("同步 Railway 云端", systemImage: "arrow.triangle.2.circlepath") {
                         Task { @MainActor in await workspace.syncEngine.syncNow() }
                     }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Palette.ink)
-                        .frame(width: 32, height: 32)
-                        .background(Palette.surface, in: Circle())
-                        .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .frame(width: 32, height: 32)
-                .help("快捷导入与同步")
             }
 
             searchFieldBar
@@ -627,7 +617,7 @@ struct SoftApProgressCard: View {
 
     var body: some View {
         let p = workspace.softAp.progress
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Label("Wi-Fi 高速快传", systemImage: "wifi")
                     .font(Typo.cardTitle)
@@ -636,7 +626,7 @@ struct SoftApProgressCard: View {
                         .controlSize(.small)
                 }
                 Spacer()
-                BeanButton(title: "取消", variant: .danger, size: .compact) {
+                BeanButton(title: "取消", variant: .subtle, size: .compact) {
                     workspace.cancelBatchSoftAp()
                 }
             }
@@ -646,24 +636,32 @@ struct SoftApProgressCard: View {
                 .foregroundStyle(p.phase == .error ? Palette.danger : Palette.inkSecondary)
 
             if let ep = p.endpoint, (p.phase == .awaitingJoin || p.phase == .error) {
-                FlowRow(spacing: 8, lineSpacing: 8) {
-                    Text("热点：\(ep.ssid)")
+                HStack(spacing: 8) {
+                    Text("热点")
+                        .font(Typo.badgeStrong)
+                        .foregroundStyle(Palette.inkTertiary)
+                    Text(ep.ssid)
                         .font(Typo.monoCode)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
                     BeanButton(title: "复制密码", systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
                         copyToPasteboard(ep.password)
                         workspace.showNotice("已复制热点密码")
                     }
-                    BeanButton(
-                        title: p.phase == .error ? "重试传输" : "已连接热点，开始传输",
-                        systemImage: p.phase == .error ? "arrow.clockwise" : nil,
-                        variant: .primary,
-                        size: .compact
-                    ) {
-                        Task { @MainActor in await workspace.runBatchSoftApTransfer(endpoint: ep) }
-                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Palette.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                BeanButton(
+                    title: p.phase == .error ? "重试快传" : "已连接热点，开始传输",
+                    systemImage: p.phase == .error ? "arrow.clockwise" : "arrow.down.circle",
+                    variant: .primary,
+                    size: .compact,
+                    fullWidth: true
+                ) {
+                    Task { @MainActor in await workspace.runBatchSoftApTransfer(endpoint: ep) }
                 }
             }
 
@@ -672,7 +670,7 @@ struct SoftApProgressCard: View {
                     .tint(Palette.accent)
             }
         }
-        .padding(13)
-        .cardSurface(radius: 13)
+        .padding(14)
+        .cardSurface(radius: 14)
     }
 }

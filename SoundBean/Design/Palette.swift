@@ -140,3 +140,61 @@ func copyToPasteboard(_ value: String) {
     NSPasteboard.general.setString(value, forType: .string)
     #endif
 }
+
+@MainActor
+func shareOrExportAudioFile(_ url: URL, suggestedTitle: String) throws {
+    let safeBase = suggestedTitle
+        .replacingOccurrences(of: "/", with: "-")
+        .replacingOccurrences(of: ":", with: "-")
+        .replacingOccurrences(of: "\\", with: "-")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension
+    let exportFilename = "\(safeBase.isEmpty ? "录音音频" : safeBase).\(ext)"
+
+    #if os(iOS)
+    let shareDir = FileManager.default.temporaryDirectory.appendingPathComponent("SoundBeanShare", isDirectory: true)
+    try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+    let stagedURL = shareDir.appendingPathComponent(exportFilename)
+    if stagedURL.standardizedFileURL != url.standardizedFileURL {
+        try? FileManager.default.removeItem(at: stagedURL)
+        if (try? FileManager.default.linkItem(at: url, to: stagedURL)) == nil {
+            try FileManager.default.copyItem(at: url, to: stagedURL)
+        }
+    }
+
+    guard let scene = UIApplication.shared.connectedScenes
+        .compactMap({ $0 as? UIWindowScene })
+        .first(where: { $0.activationState == .foregroundActive })
+        ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+          let root = scene.keyWindow?.rootViewController else {
+        return
+    }
+    var top = root
+    while let presented = top.presentedViewController {
+        top = presented
+    }
+    let activity = UIActivityViewController(activityItems: [stagedURL], applicationActivities: nil)
+    if let pop = activity.popoverPresentationController {
+        pop.sourceView = top.view
+        pop.sourceRect = CGRect(x: top.view.bounds.midX, y: 64, width: 1, height: 1)
+    }
+    top.present(activity, animated: true)
+    #else
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = exportFilename
+    panel.canCreateDirectories = true
+    if panel.runModal() == .OK, let dest = panel.url, dest.standardizedFileURL != url.standardizedFileURL {
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.copyItem(at: url, to: dest)
+    }
+    #endif
+}
+
+#if os(macOS)
+@MainActor
+func revealAudioInFinder(_ url: URL) {
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+}
+#endif

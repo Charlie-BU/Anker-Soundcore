@@ -344,10 +344,57 @@ enum KeychainStore {
 enum HostNameHelper {
     static func currentDeviceName() -> String {
         #if os(macOS)
-        return Host.current().localizedName ?? "Mac"
+        return friendlyDisplayName(Host.current().localizedName ?? "Mac", fallback: "Mac")
         #else
-        return ProcessInfo.processInfo.hostName
+        return friendlyDisplayName(ProcessInfo.processInfo.hostName, fallback: "iPhone")
         #endif
+    }
+
+    /// Converts raw mDNS hostnames like `charlies-iphone-17.local` into clean human titles (`Charlies iPhone 17`),
+    /// maps cellular fallback `localhost` to a friendly device label, and preserves space-formatted names.
+    static func friendlyDisplayName(_ raw: String, fallback: String = "已配对设备") -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return fallback }
+
+        for suffix in [".localdomain.", ".localdomain", ".local.", ".local", ".lan.", ".lan"]
+            where cleaned.lowercased().hasSuffix(suffix) {
+            cleaned.removeLast(suffix.count)
+            break
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.lowercased() == "localhost" {
+            return fallback
+        }
+
+        if !cleaned.contains(" ") && cleaned.contains("-") {
+            let appleTokens: [String: String] = [
+                "iphone": "iPhone",
+                "ipad": "iPad",
+                "macbook": "MacBook",
+                "imac": "iMac",
+                "mac": "Mac",
+                "airpods": "AirPods",
+                "pro": "Pro",
+                "air": "Air",
+                "max": "Max",
+                "mini": "mini",
+                "plus": "Plus",
+                "ultra": "Ultra",
+                "se": "SE",
+            ]
+            let parts = cleaned.split(separator: "-").map { token -> String in
+                let sub = String(token)
+                if let mapped = appleTokens[sub.lowercased()] {
+                    return mapped
+                }
+                guard let first = sub.first else { return sub }
+                return first.uppercased() + sub.dropFirst()
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " ")
+            }
+        }
+        return cleaned
     }
 
     static var platformSlug: String {

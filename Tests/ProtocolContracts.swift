@@ -791,6 +791,14 @@ enum ProtocolContractChecks {
         try expect(KeychainStore.loadCloudSession(appSupportDirectory: tempDir) == nil, "Cleared cloud session returns nil")
         KeychainStore.clearAllVaultItems(appSupportDirectory: tempDir)
         try expect(KeychainStore.loadDeviceAuth(serialNumber: "3200007f1d05d78f", appSupportDirectory: tempDir) == nil, "clearAllVaultItems wipes all saved 0B/8B keys")
+
+        // Friendly device display name humanizes raw mDNS `.local` slugs while preserving space-formatted names
+        try expect(HostNameHelper.friendlyDisplayName("charlies-iphone-17.local") == "Charlies iPhone 17", "mDNS iPhone slug converts to clean display name")
+        try expect(HostNameHelper.friendlyDisplayName("MacBook-Pro.local.") == "MacBook Pro", "mDNS MacBook slug strips .local. and joins words")
+        try expect(HostNameHelper.friendlyDisplayName("Charlie's MacBook Pro for Work") == "Charlie's MacBook Pro for Work", "Already formatted Mac name is preserved")
+        try expect(HostNameHelper.friendlyDisplayName("localhost", fallback: "iPhone") == "iPhone"
+            && HostNameHelper.friendlyDisplayName("localhost.localdomain", fallback: "iPhone") == "iPhone",
+            "Cellular fallback localhost maps to friendly fallback device label")
     }
 }
 

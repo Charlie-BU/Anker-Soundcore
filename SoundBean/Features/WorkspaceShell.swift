@@ -25,6 +25,7 @@ struct WorkspaceShell: View {
     @State private var searchText = ""
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
         let pendingPair = workspace.pendingPairConfirmation
@@ -338,6 +339,7 @@ struct WorkspaceShell: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
     #endif
 
@@ -371,16 +373,15 @@ struct WorkspaceShell: View {
     }
 
     private var iosFloatingGlassDock: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             iosDockTabItem(.library)
             iosDockTabItem(.device)
             iosDockTabItem(.settings)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(5)
         .glassCapsule(interactive: false)
         .padding(.horizontal, 24)
-        .padding(.top, 8)
+        .padding(.top, 6)
         .padding(.bottom, 4)
     }
 
@@ -392,21 +393,28 @@ struct WorkspaceShell: View {
                 workspace.selectedTab = tab
             }
         } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 2.5) {
                 Image(systemName: tab.symbol)
-                    .font(.system(size: 18, weight: active ? .semibold : .medium))
+                    .font(.system(size: 17.5, weight: active ? .semibold : .medium))
                 Text(tab.shortTitle)
-                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
             .frame(maxWidth: .infinity)
-            .frame(height: 50)
-            .background(active ? Palette.hover : Color.clear, in: Capsule())
+            .frame(height: 48)
+            .background {
+                if active {
+                    Capsule()
+                        .fill(Palette.surfaceRaised)
+                        .overlay(Capsule().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tab.title)
+        .accessibilityAddTraits(active ? .isSelected : [])
         .sensoryFeedback(.selection, trigger: active)
     }
     #endif

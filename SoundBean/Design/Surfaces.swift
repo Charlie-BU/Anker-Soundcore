@@ -254,12 +254,12 @@ enum BeanControlSize {
     var height: CGFloat {
         #if os(macOS)
         switch self {
-        case .regular: 38
-        case .compact: 33
+        case .regular: 36
+        case .compact: 32
         }
         #else
         switch self {
-        case .regular: 44
+        case .regular: 42
         case .compact: 38
         }
         #endif
@@ -267,8 +267,8 @@ enum BeanControlSize {
 
     var horizontalPadding: CGFloat {
         switch self {
-        case .regular: 16
-        case .compact: 13
+        case .regular: 15
+        case .compact: 12
         }
     }
 
@@ -289,19 +289,19 @@ enum BeanControlSize {
     var iconSize: CGFloat {
         #if os(macOS)
         switch self {
-        case .regular: 14
-        case .compact: 13
+        case .regular: 13.5
+        case .compact: 12.5
         }
         #else
         switch self {
-        case .regular: 15
+        case .regular: 14.5
         case .compact: 13.5
         }
         #endif
     }
 }
 
-/// Non-wrapping Beautiful UI action button (`--b-r-control: 9pt`, monochrome primary, crisp hairline secondary).
+/// Non-wrapping Beautiful UI action button (`--b-r-control: 9.5pt`, monochrome primary, crisp hairline secondary).
 /// Guarantees single-line rendering (never wraps mid-word or stacks vertically).
 struct BeanButton: View {
     let title: String
@@ -341,12 +341,12 @@ struct BeanButton: View {
         case .primary: return .clear
         case .secondary: return Palette.hairlineStrong
         case .subtle: return Palette.hairline
-        case .danger: return Palette.danger.opacity(0.28)
+        case .danger: return Palette.danger.opacity(0.26)
         }
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 9.5, style: .continuous)
         Button(action: action) {
             HStack(spacing: 6) {
                 if busy {
@@ -360,6 +360,7 @@ struct BeanButton: View {
                 Text(title)
                     .font(variant == .primary ? size.strongFont : size.font)
                     .lineLimit(1)
+                    .minimumScaleFactor(fullWidth ? 0.88 : 1.0)
             }
             .foregroundStyle(foreground)
             .padding(.horizontal, size.horizontalPadding)
@@ -453,12 +454,49 @@ private struct OptionalCircleGlassModifier: ViewModifier {
     }
 }
 
+/// Pure circular (`Circle()`) native menu trigger button (`width == height`) — replaces clumsy `[⋯ 更多 ⌄]` boxes.
+/// Only pass standard `Button` & `Divider` items inside `content` (never `ShareLink`) so `NSMenu` highlight geometry stays exact.
+struct CircleMenuButton<MenuItems: View>: View {
+    let symbol: String
+    let label: String
+    var diameter: CGFloat = {
+        #if os(macOS)
+        return 34
+        #else
+        return 38
+        #endif
+    }()
+    var iconSize: CGFloat = 14.5
+    @ViewBuilder let content: () -> MenuItems
+
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(Palette.ink)
+                .frame(width: diameter, height: diameter)
+                .background(Palette.surface, in: Circle())
+                .overlay(Circle().strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(width: diameter, height: diameter)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+}
+
 /// Beautiful UI dropdown select menu replacing ugly truncated macOS bevel `Picker`s.
 struct BeanSelectMenu<Value: Hashable>: View {
     struct Option: Identifiable {
         let value: Value
         let title: String
-        var subtitle: String? = nil
         var id: Value { value }
     }
 
@@ -527,6 +565,7 @@ struct BeanSelectMenu<Value: Hashable>: View {
 }
 
 /// Beautiful UI sliding segmented control replacing raw Aqua blue `Picker(.segmented)`.
+/// Renders optional counts inline with tabular digits (zero triple-nested badge borders).
 struct BeanSegmentedTabs<Value: Hashable>: View {
     struct Segment: Identifiable {
         let value: Value
@@ -544,8 +583,16 @@ struct BeanSegmentedTabs<Value: Hashable>: View {
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
 
+    private var segmentHeight: CGFloat {
+        #if os(macOS)
+        return 32
+        #else
+        return 36
+        #endif
+    }
+
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: 10.5, style: .continuous)
         HStack(spacing: 3) {
             ForEach(segments) { seg in
                 let active = selection == seg.value
@@ -554,40 +601,38 @@ struct BeanSegmentedTabs<Value: Hashable>: View {
                         selection = seg.value
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4.5) {
                         Text(seg.title)
-                            .font(active ? Typo.controlStrong : Typo.control)
+                            .font(active ? Typo.controlCompactStrong : Typo.controlCompact)
                             .lineLimit(1)
                         if let count = seg.count, count > 0 {
                             Text("\(count)")
-                                .font(Typo.badgeStrong.monospacedDigit())
+                                .font(Typo.badge.monospacedDigit())
                                 .foregroundStyle(active ? Palette.inkSecondary : Palette.inkTertiary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Palette.canvas, in: Capsule())
                         }
                     }
                     .foregroundStyle(active ? Palette.ink : Palette.inkSecondary)
                     .padding(.horizontal, expandEqually ? 8 : 14)
-                    .frame(maxWidth: expandEqually ? .infinity : nil, minHeight: 35)
+                    .frame(maxWidth: expandEqually ? .infinity : nil, minHeight: segmentHeight)
                     .background {
                         if active {
-                            let thumbShape = RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            let thumbShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                             thumbShape
                                 .fill(Palette.surfaceRaised)
-                                .overlay(thumbShape.strokeBorder(Palette.hairline, lineWidth: max(0.75, 1 / scale)))
-                                .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+                                .overlay(thumbShape.strokeBorder(Palette.hairlineStrong, lineWidth: max(0.75, 1 / scale)))
+                                .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2.5, y: 1)
                                 .matchedGeometryEffect(id: "seg-thumb", in: thumbSpace)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .padding(3)
         .background(Palette.canvas, in: trackShape)
-        .overlay(trackShape.strokeBorder(Palette.hairline, lineWidth: max(0.75, 1 / scale)))
+        .overlay(trackShape.strokeBorder(Palette.hairlineSoft, lineWidth: max(0.75, 1 / scale)))
     }
 }
 
@@ -641,7 +686,7 @@ struct FlowRow: Layout {
     }
 }
 
-// MARK: - Structured Cards, Setting Groups & Headers
+// MARK: - Structured Cards, Setting Groups & List Rows
 
 struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
     let title: String
@@ -666,30 +711,17 @@ struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 10) {
-                        headerIcon
-                        Text(title)
-                            .font(Typo.cardTitle)
-                            .foregroundStyle(Palette.ink)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 8)
-                        accessory()
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline, spacing: 9) {
-                            headerIcon
-                            Text(title)
-                                .font(Typo.cardTitle)
-                                .foregroundStyle(Palette.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        accessory()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .center, spacing: 10) {
+                    headerIcon
+                    Text(title)
+                        .font(Typo.cardTitle)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                        .layoutPriority(2)
+                    Spacer(minLength: 8)
+                    accessory()
+                        .layoutPriority(1)
                 }
 
                 if let subtitle, !subtitle.isEmpty {
@@ -704,10 +736,10 @@ struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
             .padding(.vertical, 14)
 
             Rectangle()
-                .fill(Palette.hairline)
+                .fill(Palette.hairlineSoft)
                 .frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 13) {
                 content()
             }
             .padding(16)
@@ -721,9 +753,10 @@ struct SettingsGroupCard<HeaderAccessory: View, Content: View>: View {
     private var headerIcon: some View {
         if let systemImage {
             Image(systemName: systemImage)
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(Palette.inkSecondary)
-                .frame(width: 22)
+                .frame(width: 28, height: 28)
+                .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
         }
     }
 }
@@ -734,45 +767,117 @@ struct SettingRow<Control: View>: View {
     @ViewBuilder let control: () -> Control
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(Typo.rowTitle)
-                        .foregroundStyle(Palette.ink)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(Typo.sublabel)
-                            .foregroundStyle(Palette.inkSecondary)
-                            .lineSpacing(2)
-                            .frame(minWidth: 150, idealWidth: 150, maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 10)
-                control()
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(Typo.rowTitle)
-                        .foregroundStyle(Palette.ink)
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(Typo.rowTitle)
+                    .foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Typo.sublabel)
+                        .foregroundStyle(Palette.inkSecondary)
+                        .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(Typo.sublabel)
-                            .foregroundStyle(Palette.inkSecondary)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
-                control()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            control()
+                .fixedSize(horizontal: true, vertical: false)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Collapsible disclosure row replacing floating `[凭证配置]` / `[离线语音兜底]` / `[展开]` pills.
+struct BeanDisclosureRow: View {
+    let title: String
+    var detail: String? = nil
+    var systemImage: String? = nil
+    @Binding var isExpanded: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private var minRowHeight: CGFloat {
+        #if os(macOS)
+        return 36
+        #else
+        return 42
+        #endif
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(reduced ? nil : BeanMotion.menu) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Palette.inkSecondary)
+                        .frame(width: 20)
+                }
+                Text(title)
+                    .font(Typo.control)
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(Typo.badge.monospaced())
+                        .foregroundStyle(Palette.inkTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.inkTertiary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            }
+            .frame(minHeight: minRowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpanded ? "已展开" : "已收起")
+    }
+}
+
+/// Quiet Apple-HIG destructive row replacing floating red `.danger` pills inside button clusters.
+struct BeanDestructiveRow: View {
+    let title: String
+    var systemImage: String = "trash"
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var enabled
+
+    private var minRowHeight: CGFloat {
+        #if os(macOS)
+        return 36
+        #else
+        return 42
+        #endif
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 20)
+                Text(title)
+                    .font(Typo.control)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(enabled ? Palette.danger : Palette.inkTertiary)
+            .frame(minHeight: minRowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressStyle())
     }
 }
 
@@ -791,12 +896,13 @@ struct StatusBadge: View {
             Text(text)
                 .font(Typo.badge)
                 .lineLimit(1)
+                .truncationMode(.tail)
         }
         .foregroundStyle(tone)
         .padding(.horizontal, 9.5)
         .padding(.vertical, 4.5)
         .background(tone.opacity(0.11), in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
     }
 }
 
